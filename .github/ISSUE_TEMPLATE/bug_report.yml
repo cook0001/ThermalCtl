@@ -1,0 +1,55 @@
+name: Bug report
+description: Report an AppleSMC read/write, daemon, CLI, or GUI issue in ThermalCtl
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - thermalctld (LaunchDaemon / AppleSMC writes)
+        - ThermalCtlApp (SwiftUI GUI / Menu Bar)
+        - thermalctl (CLI)
+        - Sensor discovery / Curve engine
+        - Build / Packaging
+    validations:
+      required: true
+
+  - type: input
+    id: hardware
+    attributes:
+      label: Mac model, CPU architecture, and macOS version
+      placeholder: "e.g. MacPro6,1 (x86_64), macOS 15.x or MacBookPro18,1 (arm64), macOS 15.x"
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: ThermalCtl version or commit
+      placeholder: "e.g. v0.1.0 or commit SHA"
+    validations:
+      required: true
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the error, fan behavior, or sensor mismatch and what you expected.
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: thermalctl probe output and daemon logs
+      description: Include relevant `thermalctl` sensor/SMC probe output or launchd logs.
+      render: text

@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Documentation & Downloads
+    url: https://fancontrol.patchcraft.dev/
+    about: ThermalCtl and Linux Fan Control documentation, setup guides, and releases.
+  - name: Security Vulnerability Reporting
+    url: https://github.com/cook0001/ThermalCtl/security/advisories/new
+    about: Privately report privilege escalation, IPC, or daemon security issues.

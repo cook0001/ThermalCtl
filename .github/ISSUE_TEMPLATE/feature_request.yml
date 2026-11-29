@@ -1,0 +1,20 @@
+name: Feature request
+description: Propose hardware support or a new feature for ThermalCtl
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Hardware model or use case
+      description: Describe the Mac model, SMC key set, or fan control workflow you want supported.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Outline how the daemon, CLI, or menu bar app should behave.
+    validations:
+      required: true
