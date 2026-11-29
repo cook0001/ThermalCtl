@@ -44,7 +44,7 @@ if [[ -n "${RAW_KEY}" ]]; then
   fi
   chmod 0600 "${KEY_FILE}"
 
-  gpg --batch "${PASS_ARGS[@]}" --import "${KEY_FILE}"
+  gpg --batch ${PASS_ARGS[@]+"${PASS_ARGS[@]}"} --import "${KEY_FILE}"
   rm -f "${KEY_FILE}"
 fi
 
@@ -56,6 +56,6 @@ fi
 
 gpg --batch --yes --armor --export "${KEY_FPR}" > "${TARGET_DIR}/KEYS.asc"
 gpg --batch --yes --armor --digest-algo SHA256 --local-user "${KEY_FPR}" \
-  "${PASS_ARGS[@]}" --detach-sign --output "${TARGET_DIR}/SHA256SUMS.txt.asc" "${TARGET_DIR}/SHA256SUMS.txt"
+  ${PASS_ARGS[@]+"${PASS_ARGS[@]}"} --detach-sign --output "${TARGET_DIR}/SHA256SUMS.txt.asc" "${TARGET_DIR}/SHA256SUMS.txt"
 gpg --batch --verify "${TARGET_DIR}/SHA256SUMS.txt.asc" "${TARGET_DIR}/SHA256SUMS.txt"
 echo "Signed SHA256SUMS.txt with GPG key ${KEY_FPR}."
