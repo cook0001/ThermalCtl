@@ -1,0 +1,306 @@
+import Darwin
+import Foundation
+
+public enum SocketPaths {
+    public static let systemSocket = "/var/run/thermalctl/daemon.sock"
+
+    public static func defaultDaemonSocketPath() -> String {
+        if let env = ProcessInfo.processInfo.environment["THERMALCTL_SOCKET"], !env.isEmpty {
+            return env
+        }
+        if geteuid() == 0 {
+            return systemSocket
+        }
+        return "\(NSHomeDirectory())/Library/Caches/ThermalCtl/daemon.sock"
+    }
+
+    public static func candidateSockets(explicit: String? = nil) -> [String] {
+        var paths: [String] = []
+        if let explicit, !explicit.isEmpty {
+            paths.append(explicit)
+        }
+        if let env = ProcessInfo.processInfo.environment["THERMALCTL_SOCKET"], !env.isEmpty {
+            paths.append(env)
+        }
+        paths.append(systemSocket)
+        paths.append("\(NSHomeDirectory())/Library/Caches/ThermalCtl/daemon.sock")
+        return paths
+    }
+}
+
+public enum PeerAuth {
+    private static let allowedGroups = ["admin", "wheel"]
+
+    public static func peerUID(for fd: Int32) -> uid_t? {
+        var euid: uid_t = 0
+        var egid: gid_t = 0
+        if getpeereid(fd, &euid, &egid) == 0 {
+            return euid
+        }
+        return nil
+    }
+
+    public static func isAuthorized(peerUID: uid_t?, daemonUID: uid_t = geteuid()) -> Bool {
+        guard let uid = peerUID else { return false }
+        if uid == 0 || uid == daemonUID { return true }
+
+        if let envUids = ProcessInfo.processInfo.environment["THERMALCTL_ALLOWED_UIDS"] {
+            let tokens = envUids.split { $0 == "," || $0 == " " }
+            for token in tokens {
+                if let parsed = uid_t(token), parsed == uid {
+                    return true
+                }
+            }
+        }
+
+        guard let pw = getpwuid(uid), let namePtr = pw.pointee.pw_name else {
+            return false
+        }
+        let username = String(cString: namePtr)
+        let primaryGid = pw.pointee.pw_gid
+
+        for gname in allowedGroups {
+            guard let gr = getgrnam(gname) else { continue }
+            if primaryGid == gr.pointee.gr_gid {
+                return true
+            }
+            if var members = gr.pointee.gr_mem {
+                while let mPtr = members.pointee {
+                    if String(cString: mPtr) == username {
+                        return true
+                    }
+                    members = members.advanced(by: 1)
+                }
+            }
+        }
+        return false
+    }
+}
+
+public final class UnixIPCClient: @unchecked Sendable {
+    public let socketPath: String?
+    private let errorLock = NSLock()
+    private var _lastError: String?
+
+    public var lastError: String? {
+        get {
+            errorLock.lock()
+            defer { errorLock.unlock() }
+            return _lastError
+        }
+        set {
+            errorLock.lock()
+            defer { errorLock.unlock() }
+            _lastError = newValue
+        }
+    }
+
+    public init(socketPath: String? = nil) {
+        self.socketPath = socketPath
+    }
+
+    private func resolveSocket() -> String? {
+        for path in SocketPaths.candidateSockets(explicit: socketPath) {
+            if FileManager.default.fileExists(atPath: path) {
+                return path
+            }
+        }
+        return nil
+    }
+
+    public func sendRequest(_ payload: [String: Any], timeoutSeconds: Int = 1) -> IPCResponse? {
+        lastError = nil
+        guard let path = resolveSocket() else {
+            lastError = "Daemon socket not found"
+            return nil
+        }
+
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else {
+            lastError = "Failed to create Unix socket"
+            return nil
+        }
+        defer { close(fd) }
+
+        var noSigPipe: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+        var tv = timeval(tv_sec: timeoutSeconds, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let maxLen = MemoryLayout.size(ofValue: addr.sun_path)
+        let pathBytes = Array(path.utf8)
+        guard pathBytes.count < maxLen else {
+            lastError = "Socket path too long"
+            return nil
+        }
+        withUnsafeMutableBytes(of: &addr.sun_path) { rawBuf in
+            rawBuf.copyBytes(from: pathBytes)
+            rawBuf[pathBytes.count] = 0
+        }
+
+        let connectRes = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                connect(fd, saPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        guard connectRes == 0 else {
+            lastError = "Failed to connect to daemon (\(String(cString: strerror(errno))))"
+            return nil
+        }
+
+        guard var reqData = try? JSONSerialization.data(withJSONObject: payload) else {
+            lastError = "Failed to encode IPC request"
+            return nil
+        }
+        reqData.append(0x0A)
+
+        let writeOk = reqData.withUnsafeBytes { buf -> Bool in
+            guard let base = buf.baseAddress else { return false }
+            var sent = 0
+            while sent < reqData.count {
+                let n = Darwin.write(fd, base.advanced(by: sent), reqData.count - sent)
+                if n <= 0 { return false }
+                sent += n
+            }
+            return true
+        }
+        guard writeOk else {
+            lastError = "Failed writing IPC request"
+            return nil
+        }
+
+        var responseData = Data()
+        var buffer = [UInt8](repeating: 0, count: 16384)
+        while responseData.count < 512 * 1024 {
+            let n = Darwin.read(fd, &buffer, buffer.count)
+            if n <= 0 { break }
+            responseData.append(contentsOf: buffer[0..<n])
+            if buffer[0..<n].contains(0x0A) { break }
+        }
+
+        if let nlIndex = responseData.firstIndex(of: 0x0A) {
+            responseData = responseData.prefix(upTo: nlIndex)
+        }
+        guard !responseData.isEmpty else {
+            lastError = "Empty response from daemon"
+            return nil
+        }
+
+        do {
+            let resp = try JSONDecoder().decode(IPCResponse.self, from: responseData)
+            if resp.status != "ok" {
+                lastError = resp.message ?? "Daemon returned an error"
+            }
+            return resp
+        } catch {
+            lastError = "Invalid JSON response: \(error.localizedDescription)"
+            return nil
+        }
+    }
+
+    public func getStatus(fallbackHardware: HardwareBackend? = nil) -> StatusData {
+        if let resp = sendRequest(["action": "status"]), resp.status == "ok", var data = resp.data {
+            data.daemonConnected = true
+            return data
+        }
+
+        let hw = fallbackHardware ?? AppleSMCBackend()
+        let cfg = ConfigStore().config
+        let engine = CurveEngine(
+            customPoints: cfg.customCurve.compactMap { $0.count >= 2 ? CurvePoint(temp: $0[0], percent: $0[1]) : nil },
+            hysteresisDeadband: cfg.tuning.hysteresisDeadband,
+            stepDownRate: cfg.tuning.stepDownRate,
+            smoothingWindowSec: cfg.tuning.smoothingWindowSec,
+            criticalTemp: cfg.alerts.critTempThreshold
+        )
+        engine.setProfile(cfg.activeProfile)
+
+        let temps = hw.getTemperatures(source: cfg.sensorSource)
+        let fans = hw.getFanStatuses()
+        let conflicts = hw.checkConflictingServices(force: false)
+        let previewPct: Double? = (engine.activeProfile == "firmware")
+            ? nil
+            : (engine.previewPercent(temp: temps.controlTemp) * 10.0).rounded() / 10.0
+        let previewRpm: Int?
+        if let pct = previewPct, let first = fans.first {
+            previewRpm = percentToRpm(pct, minRpm: first.minRpm, maxRpm: first.maxRpm)
+        } else {
+            previewRpm = nil
+        }
+
+        return StatusData(
+            platform: hw.platformName,
+            machineModel: hw.machineModel,
+            daemonConnected: false,
+            authorized: false,
+            mode: engine.activeProfile == "firmware" ? "firmware" : "curve",
+            temperatures: temps,
+            fans: fans,
+            sensorSource: cfg.sensorSource,
+            sensorSources: hw.getSensorSources(gpuTemps: temps.gpuTemps),
+            curve: engine.snapshot(),
+            calculatedTargetPct: previewPct,
+            calculatedTargetRpm: previewRpm,
+            manualOverrides: [:],
+            conflicts: conflicts,
+            canControl: false,
+            alerts: cfg.alerts,
+            activeAlerts: [],
+            history: []
+        )
+    }
+
+    @discardableResult
+    public func setProfile(_ name: String) -> Bool {
+        sendRequest(["action": "set_profile", "profile": name])?.status == "ok"
+    }
+
+    @discardableResult
+    public func setSensorSource(_ source: String) -> Bool {
+        sendRequest(["action": "set_sensor_source", "source": source])?.status == "ok"
+    }
+
+    @discardableResult
+    public func setCustomCurve(_ points: [CurvePoint]) -> Bool {
+        let raw = points.map { [$0.temp, $0.percent] }
+        return sendRequest(["action": "set_custom_curve", "points": raw])?.status == "ok"
+    }
+
+    @discardableResult
+    public func setTuning(_ tuning: TuningConfig) -> Bool {
+        let payload: [String: Any] = [
+            "hysteresis_deadband": tuning.hysteresisDeadband,
+            "step_down_rate": tuning.stepDownRate,
+            "smoothing_window_sec": tuning.smoothingWindowSec,
+        ]
+        return sendRequest(["action": "set_tuning", "tuning": payload])?.status == "ok"
+    }
+
+    @discardableResult
+    public func setAlerts(_ alerts: AlertsConfig) -> Bool {
+        let payload: [String: Any] = [
+            "enabled": alerts.enabled,
+            "crit_temp_threshold": alerts.critTempThreshold,
+            "fan_stall_rpm": alerts.fanStallRpm,
+        ]
+        return sendRequest(["action": "set_alerts", "alerts": payload])?.status == "ok"
+    }
+
+    @discardableResult
+    public func setManualPercent(fanId: String = "all", percent: Double) -> Bool {
+        sendRequest(["action": "set_manual", "fan_id": fanId, "percent": percent])?.status == "ok"
+    }
+
+    @discardableResult
+    public func setManualRpm(fanId: String = "all", rpm: Int) -> Bool {
+        sendRequest(["action": "set_manual", "fan_id": fanId, "rpm": rpm])?.status == "ok"
+    }
+
+    @discardableResult
+    public func resetAuto() -> Bool {
+        sendRequest(["action": "reset_auto"])?.status == "ok"
+    }
+}

@@ -1,0 +1,341 @@
+import Charts
+import ThermalCtlCore
+import SwiftUI
+
+struct TelemetryView: View {
+    @ObservedObject var model: ThermalCtlModel
+
+    private var history: [HistorySample] { model.effectiveHistory }
+    private var minRpm: Int { model.primaryFan?.minRpm ?? 790 }
+    private var maxRpm: Int { model.primaryFan?.maxRpm ?? 1900 }
+
+    private var peakTemp: Double {
+        let vals = history.flatMap { sample -> [Double] in
+            [sample.cpu, sample.gpu1 ?? 0, sample.gpu2 ?? 0].filter { $0 > 0 }
+        }
+        return vals.max() ?? model.status.temperatures.controlTemp
+    }
+
+    private var avgRpm: Int {
+        let rpms = history.map(\.rpm).filter { $0 > 0 }
+        guard !rpms.isEmpty else { return model.primaryFan?.currentRpm ?? 0 }
+        return Int((Double(rpms.reduce(0, +)) / Double(rpms.count)).rounded())
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 16) {
+                StatusBanner(model: model)
+
+                SectionCard(
+                    title: "Rolling 60-Second Telemetry",
+                    subtitle: "Live CPU, GPU, and primary fan speed history"
+                ) {
+                    legendRow
+                    telemetryChart
+                        .frame(height: 250)
+                }
+
+                SectionCard(title: "60-Second Summary") {
+                    VStack(spacing: 10) {
+                        HStack {
+                            Text("Peak Temperature")
+                            Spacer()
+                            TempBadge(temp: peakTemp)
+                        }
+                        Divider()
+                        HStack {
+                            Text("Average Fan Speed")
+                            Spacer()
+                            Text(avgRpm > 0 ? "\(avgRpm) RPM" : "-- RPM")
+                                .font(.callout.monospacedDigit().weight(.semibold))
+                        }
+                    }
+                }
+            }
+            .padding(20)
+        }
+    }
+
+    private var legendRow: some View {
+        let temps = model.status.temperatures
+        let rpm = model.primaryFan?.currentRpm
+
+        return HStack(spacing: 16) {
+            Label(String(format: "CPU %.1f °C", temps.cpuTemp), systemImage: "circle.fill")
+                .foregroundStyle(Color.accentColor)
+            if temps.gpuTemps.count > 0 {
+                Label(String(format: "GPU 1 %.1f °C", temps.gpuTemps[0].temp), systemImage: "circle.fill")
+                    .foregroundStyle(Color.orange)
+            }
+            if temps.gpuTemps.count > 1 {
+                Label(String(format: "GPU 2 %.1f °C", temps.gpuTemps[1].temp), systemImage: "circle.fill")
+                    .foregroundStyle(Color.purple)
+            }
+            Label(rpm.map { "Fan \($0) RPM" } ?? "Fan -- RPM", systemImage: "circle.fill")
+                .foregroundStyle(Color.green)
+        }
+        .font(.caption.monospacedDigit())
+    }
+
+    private var telemetryChart: some View {
+        Chart {
+            ForEach(Array(history.enumerated()), id: \.offset) { idx, sample in
+                if sample.cpu > 0 {
+                    LineMark(
+                        x: .value("Sample", idx),
+                        y: .value("Value", sample.cpu),
+                        series: .value("Series", "CPU")
+                    )
+                    .foregroundStyle(Color.accentColor)
+                    .lineStyle(StrokeStyle(lineWidth: 2.2))
+                }
+                if let g1 = sample.gpu1, g1 > 0 {
+                    LineMark(
+                        x: .value("Sample", idx),
+                        y: .value("Value", g1),
+                        series: .value("Series", "GPU 1")
+                    )
+                    .foregroundStyle(Color.orange)
+                    .lineStyle(StrokeStyle(lineWidth: 1.8))
+                }
+                if let g2 = sample.gpu2, g2 > 0 {
+                    LineMark(
+                        x: .value("Sample", idx),
+                        y: .value("Value", g2),
+                        series: .value("Series", "GPU 2")
+                    )
+                    .foregroundStyle(Color.purple)
+                    .lineStyle(StrokeStyle(lineWidth: 1.8))
+                }
+                if sample.rpm > 0 {
+                    let scaled = 20.0 + (rpmToPercent(Double(sample.rpm), minRpm: minRpm, maxRpm: maxRpm) / 100.0) * 80.0
+                    LineMark(
+                        x: .value("Sample", idx),
+                        y: .value("Value", scaled),
+                        series: .value("Series", "Fan")
+                    )
+                    .foregroundStyle(Color.green.opacity(0.8))
+                    .lineStyle(StrokeStyle(lineWidth: 1.6, dash: [5, 4]))
+                }
+            }
+        }
+        .chartYScale(domain: 20...100)
+        .chartXAxis(.hidden)
+        .chartYAxisLabel("°C (Fan dashed 0–100%)")
+    }
+}
+
+struct TuningView: View {
+    @ObservedObject var model: ThermalCtlModel
+    @State private var deadband: Double = 2.0
+    @State private var stepDownRate: Double = 3.0
+    @State private var smoothingWindow: Int = 2
+    @State private var alertsEnabled: Bool = true
+    @State private var critTemp: Double = 84.0
+    @State private var stallRpm: Int = 250
+    @State private var initialized = false
+
+    private var canMutate: Bool {
+        model.status.daemonConnected && model.status.authorized
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 16) {
+                StatusBanner(model: model)
+
+                SectionCard(
+                    title: "Acoustic Smoothing and Hysteresis",
+                    subtitle: "Prevent rapid fan pulsing during short thermal spikes"
+                ) {
+                    VStack(spacing: 12) {
+                        HStack {
+                            VStack(alignment: .leading) {
+                                Text("Hysteresis Deadband")
+                                Text("Required temperature drop before ramping down").font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Stepper(value: $deadband, in: 0.0...10.0, step: 0.5) {
+                                Text(String(format: "%.1f °C", deadband)).monospacedDigit()
+                            }
+                        }
+                        Divider()
+                        HStack {
+                            VStack(alignment: .leading) {
+                                Text("Ramp-Down Limit")
+                                Text("Maximum effort decrease per second").font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Stepper(value: $stepDownRate, in: 0.5...25.0, step: 0.5) {
+                                Text(String(format: "%.1f %%/s", stepDownRate)).monospacedDigit()
+                            }
+                        }
+                        Divider()
+                        HStack {
+                            VStack(alignment: .leading) {
+                                Text("Spike Smoothing Window")
+                                Text("Rolling moving-average window").font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Stepper(value: $smoothingWindow, in: 1...10, step: 1) {
+                                Text("\(smoothingWindow) s").monospacedDigit()
+                            }
+                        }
+                    }
+                }
+
+                SectionCard(
+                    title: "Safety Alarms and Protection",
+                    subtitle: "Hardware override and mechanical stall monitoring"
+                ) {
+                    VStack(spacing: 12) {
+                        Toggle("Enable Safety Alerts", isOn: $alertsEnabled)
+                        Divider()
+                        HStack {
+                            VStack(alignment: .leading) {
+                                Text("Critical Override Temperature")
+                                Text("Forces all fans to 100% regardless of active mode").font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Stepper(value: $critTemp, in: 70...100, step: 1) {
+                                Text(String(format: "%.0f °C", critTemp)).monospacedDigit()
+                            }
+                        }
+                        Divider()
+                        HStack {
+                            VStack(alignment: .leading) {
+                                Text("Fan Stall Threshold")
+                                Text("Warns if tachometer falls below threshold while commanded higher").font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Stepper(value: $stallRpm, in: 0...1000, step: 25) {
+                                Text("\(stallRpm) RPM").monospacedDigit()
+                            }
+                        }
+
+                        HStack {
+                            Spacer()
+                            Button("Apply Settings") {
+                                model.setTuning(
+                                    TuningConfig(
+                                        hysteresisDeadband: deadband,
+                                        stepDownRate: stepDownRate,
+                                        smoothingWindowSec: smoothingWindow
+                                    ),
+                                    alerts: AlertsConfig(
+                                        enabled: alertsEnabled,
+                                        critTempThreshold: critTemp,
+                                        fanStallRpm: stallRpm
+                                    )
+                                )
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(!canMutate)
+                        }
+                        .padding(.top, 4)
+                    }
+                }
+
+                SectionCard(title: "macOS LaunchDaemon", subtitle: "Root privileges are required to write AppleSMC fan keys") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(model.status.daemonConnected ? "Status: Connected to thermalctld" : "Status: Not connected")
+                            .font(.callout.weight(.medium))
+                        Text("Install: sudo ./scripts/install-daemon.sh")
+                            .font(.system(.caption, design: .monospaced))
+                            .textSelection(.enabled)
+                        Text("Uninstall: sudo ./scripts/uninstall-daemon.sh")
+                            .font(.system(.caption, design: .monospaced))
+                            .textSelection(.enabled)
+                    }
+                }
+            }
+            .padding(20)
+        }
+        .onAppear(perform: loadFromStatus)
+    }
+
+    private func loadFromStatus() {
+        guard !initialized else { return }
+        initialized = true
+        let t = model.status.curve.tuning
+        deadband = t.hysteresisDeadband
+        stepDownRate = t.stepDownRate
+        smoothingWindow = t.smoothingWindowSec
+        let a = model.status.alerts
+        alertsEnabled = a.enabled
+        critTemp = a.critTempThreshold
+        stallRpm = a.fanStallRpm
+    }
+}
+
+struct SensorsView: View {
+    @ObservedObject var model: ThermalCtlModel
+    @State private var filterText: String = ""
+
+    private var filteredSensors: [SensorReading] {
+        let all = model.status.temperatures.sensors
+        let q = filterText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return all }
+        return all.filter {
+            $0.id.lowercased().contains(q) || $0.label.lowercased().contains(q)
+        }
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 16) {
+                SectionCard(title: "System and Hardware") {
+                    VStack(spacing: 8) {
+                        HStack {
+                            Text("Machine Model")
+                            Spacer()
+                            Text(model.status.machineModel).foregroundStyle(.secondary)
+                        }
+                        Divider()
+                        HStack {
+                            Text("Detected Fans")
+                            Spacer()
+                            Text("\(model.status.fans.count)").foregroundStyle(.secondary)
+                        }
+                        if let fan = model.primaryFan {
+                            Divider()
+                            HStack {
+                                Text("Primary Fan Range")
+                                Spacer()
+                                Text("\(fan.minRpm)–\(fan.maxRpm) RPM").foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
+
+                SectionCard(
+                    title: "AppleSMC Temperature Sensors (\(filteredSensors.count))",
+                    subtitle: "Live sensor readings updated every second"
+                ) {
+                    TextField("Filter by SMC key or name", text: $filterText)
+                        .textFieldStyle(.roundedBorder)
+
+                    VStack(spacing: 6) {
+                        ForEach(filteredSensors) { sensor in
+                            HStack {
+                                Text(sensor.id)
+                                    .font(.system(.caption, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 48, alignment: .leading)
+                                Text(sensor.label)
+                                    .font(.callout)
+                                Spacer()
+                                TempBadge(temp: sensor.temp)
+                            }
+                            if sensor.id != filteredSensors.last?.id {
+                                Divider()
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(20)
+        }
+    }
+}

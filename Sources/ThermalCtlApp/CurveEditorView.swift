@@ -1,0 +1,230 @@
+import Charts
+import ThermalCtlCore
+import SwiftUI
+
+struct CurveEditorView: View {
+    @ObservedObject var model: ThermalCtlModel
+    @State private var editablePoints: [CurvePoint] = []
+    @State private var loadedSignature: String = ""
+
+    private var canMutate: Bool {
+        model.status.daemonConnected && model.status.authorized
+    }
+
+    private var activeProfile: String {
+        model.status.curve.activeProfile
+    }
+
+    private var activePoints: [CurvePoint] {
+        if activeProfile == "firmware" { return [] }
+        if activeProfile == "custom" { return model.status.curve.customPoints }
+        return model.status.curve.profiles[activeProfile] ?? FanProfile.defaultProfiles["balanced"] ?? []
+    }
+
+    private var minRpm: Int { model.primaryFan?.minRpm ?? 790 }
+    private var maxRpm: Int { model.primaryFan?.maxRpm ?? 1900 }
+
+    private var plotPoints: [CurvePoint] {
+        let sorted = activePoints.sorted { $0.temp < $1.temp }
+        guard let first = sorted.first, let last = sorted.last else { return [] }
+        var extended: [CurvePoint] = []
+        if first.temp > 0 { extended.append(CurvePoint(temp: 0, percent: first.percent)) }
+        extended.append(contentsOf: sorted)
+        if last.temp < 100 { extended.append(CurvePoint(temp: 100, percent: last.percent)) }
+        return extended
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 16) {
+                StatusBanner(model: model)
+
+                SectionCard(
+                    title: "Active Fan Curve",
+                    subtitle: "Temperature (°C) versus normalized fan effort (%) with live operating point"
+                ) {
+                    if activeProfile == "firmware" {
+                        Text("Hardware SMC firmware controls fan speed automatically. Emergency thermal override remains active.")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, minHeight: 200, alignment: .center)
+                    } else {
+                        curveChart
+                            .frame(height: 220)
+                    }
+
+                    HStack(spacing: 8) {
+                        ForEach(FanProfile.validNames, id: \.self) { name in
+                            Button(name == "firmware" ? "Firmware" : name.capitalized) {
+                                model.setProfile(name)
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(activeProfile == name ? .accentColor : nil)
+                            .disabled(!canMutate)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .center)
+                }
+
+                if !activePoints.isEmpty {
+                    SectionCard(title: "Active Profile Points", subtitle: "Mapped to primary fan range (\(minRpm)–\(maxRpm) RPM)") {
+                        VStack(spacing: 8) {
+                            ForEach(activePoints) { pt in
+                                HStack {
+                                    Text(String(format: "%.1f °C", pt.temp))
+                                        .font(.body.monospacedDigit())
+                                    Spacer()
+                                    Text(
+                                        String(
+                                            format: "%.0f%% (%d RPM)",
+                                            pt.percent,
+                                            percentToRpm(pt.percent, minRpm: minRpm, maxRpm: maxRpm)
+                                        )
+                                    )
+                                    .font(.callout.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                }
+                                if pt.id != activePoints.last?.id {
+                                    Divider()
+                                }
+                            }
+                        }
+                    }
+                }
+
+                SectionCard(title: "Custom Curve Editor", subtitle: "Edit temperature and effort thresholds and apply to the daemon") {
+                    VStack(spacing: 10) {
+                        ForEach(editablePoints.indices, id: \.self) { idx in
+                            HStack(spacing: 12) {
+                                Text("Point \(idx + 1)")
+                                    .font(.callout)
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 56, alignment: .leading)
+
+                                Stepper(
+                                    value: $editablePoints[idx].temp,
+                                    in: 20...100,
+                                    step: 1
+                                ) {
+                                    Text(String(format: "%.0f °C", editablePoints[idx].temp))
+                                        .font(.callout.monospacedDigit())
+                                        .frame(width: 54, alignment: .trailing)
+                                }
+
+                                Stepper(
+                                    value: $editablePoints[idx].percent,
+                                    in: 0...100,
+                                    step: 5
+                                ) {
+                                    Text(String(format: "%.0f%%", editablePoints[idx].percent))
+                                        .font(.callout.monospacedDigit())
+                                        .frame(width: 44, alignment: .trailing)
+                                }
+
+                                Text("\(percentToRpm(editablePoints[idx].percent, minRpm: minRpm, maxRpm: maxRpm)) RPM")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 72, alignment: .trailing)
+
+                                Button(role: .destructive) {
+                                    if editablePoints.count > 2 {
+                                        editablePoints.remove(at: idx)
+                                    }
+                                } label: {
+                                    Image(systemName: "trash")
+                                }
+                                .buttonStyle(.borderless)
+                                .disabled(editablePoints.count <= 2)
+                            }
+                            if idx < editablePoints.count - 1 {
+                                Divider()
+                            }
+                        }
+
+                        HStack(spacing: 10) {
+                            Button("Add Point") {
+                                let last = editablePoints.last ?? CurvePoint(temp: 50, percent: 30)
+                                editablePoints.append(
+                                    CurvePoint(
+                                        temp: min(95.0, last.temp + 8.0),
+                                        percent: min(100.0, last.percent + 15.0)
+                                    )
+                                )
+                            }
+                            Button("Save Custom Curve") {
+                                model.setCustomCurve(editablePoints)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(!canMutate || editablePoints.count < 2)
+
+                            Button("Reset to Balanced") {
+                                editablePoints = FanProfile.defaultProfiles["balanced"] ?? []
+                                model.setCustomCurve(editablePoints)
+                            }
+                            .disabled(!canMutate)
+                        }
+                        .padding(.top, 6)
+                    }
+                }
+            }
+            .padding(20)
+        }
+        .onAppear(perform: syncEditablePoints)
+        .onChange(of: model.status.curve.customPoints) { _ in
+            syncEditablePoints()
+        }
+    }
+
+    private var curveChart: some View {
+        let liveTemp = model.status.temperatures.controlTemp
+        let livePct = model.primaryFan?.percent
+
+        return Chart {
+            ForEach(plotPoints, id: \.temp) { pt in
+                AreaMark(
+                    x: .value("Temp", pt.temp),
+                    y: .value("Effort", pt.percent)
+                )
+                .foregroundStyle(Color.accentColor.opacity(0.14))
+
+                LineMark(
+                    x: .value("Temp", pt.temp),
+                    y: .value("Effort", pt.percent)
+                )
+                .foregroundStyle(Color.accentColor)
+                .lineStyle(StrokeStyle(lineWidth: 2))
+            }
+
+            ForEach(activePoints) { pt in
+                PointMark(
+                    x: .value("Temp", pt.temp),
+                    y: .value("Effort", pt.percent)
+                )
+                .foregroundStyle(Color.accentColor)
+                .symbolSize(40)
+            }
+
+            if let pct = livePct, liveTemp > 0 {
+                PointMark(
+                    x: .value("Temp", liveTemp),
+                    y: .value("Effort", pct)
+                )
+                .foregroundStyle(Color.orange)
+                .symbolSize(70)
+            }
+        }
+        .chartXScale(domain: 0...100)
+        .chartYScale(domain: 0...100)
+        .chartXAxisLabel("Temperature (°C)")
+        .chartYAxisLabel("Fan Effort (%)")
+    }
+
+    private func syncEditablePoints() {
+        let pts = model.status.curve.customPoints
+        let sig = pts.map { "\($0.temp):\($0.percent)" }.joined(separator: ",")
+        if sig != loadedSignature && !pts.isEmpty {
+            loadedSignature = sig
+            editablePoints = pts
+        }
+    }
+}

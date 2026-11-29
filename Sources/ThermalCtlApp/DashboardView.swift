@@ -1,0 +1,392 @@
+import ThermalCtlCore
+import SwiftUI
+
+struct SectionCard<Content: View>: View {
+    let title: String
+    var subtitle: String? = nil
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.headline)
+                if let subtitle, !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            content
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(nsColor: .controlBackgroundColor))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .stroke(Color(nsColor: .separatorColor), lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+    }
+}
+
+struct TempBadge: View {
+    let temp: Double
+
+    private var tint: Color {
+        if temp >= 78.0 { return .red }
+        if temp >= 65.0 { return .orange }
+        return .primary
+    }
+
+    var body: some View {
+        Text(temp > 0 ? String(format: "%.1f °C", temp) : "-- °C")
+            .font(.system(.callout, design: .monospaced).weight(.semibold))
+            .foregroundStyle(tint)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(tint.opacity(temp >= 65.0 ? 0.14 : 0.08))
+            .clipShape(RoundedRectangle(cornerRadius: 6))
+    }
+}
+
+struct StatusBanner: View {
+    @ObservedObject var model: ThermalCtlModel
+
+    private var bannerInfo: (message: String, isCritical: Bool)? {
+        if let err = model.errorMessage {
+            return (err, true)
+        }
+        if model.status.alerts.enabled, let alert = model.status.activeAlerts.first {
+            return ("\(alert.title): \(alert.message)", true)
+        }
+        if !model.status.conflicts.isEmpty {
+            return ("Conflicting fan utility active: \(model.status.conflicts.joined(separator: ", "))", false)
+        }
+        if !model.status.daemonConnected {
+            return ("Daemon not running (read-only SMC mode). Install thermalctld via sudo ./scripts/install-daemon.sh to enable fan control.", false)
+        }
+        if !model.status.authorized {
+            return ("Connected read-only: your account is not authorized to change fan speeds.", false)
+        }
+        return nil
+    }
+
+    var body: some View {
+        if let info = bannerInfo {
+            HStack(spacing: 10) {
+                Image(systemName: info.isCritical ? "exclamationmark.triangle.fill" : "info.circle.fill")
+                    .foregroundStyle(info.isCritical ? Color.red : Color.accentColor)
+                Text(info.message)
+                    .font(.callout)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                if model.errorMessage != nil {
+                    Button("Dismiss") {
+                        model.errorMessage = nil
+                    }
+                    .buttonStyle(.borderless)
+                }
+            }
+            .padding(12)
+            .background((info.isCritical ? Color.red : Color.accentColor).opacity(0.10))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8)
+                    .stroke((info.isCritical ? Color.red : Color.accentColor).opacity(0.28), lineWidth: 1)
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+        }
+    }
+}
+
+struct DashboardView: View {
+    @ObservedObject var model: ThermalCtlModel
+    @State private var manualSliderPct: Double = 35.0
+    @State private var selectedManualFan: String = "all"
+
+    private let profiles: [(key: String, title: String, subtitle: String)] = [
+        ("firmware", "Firmware Auto", "Apple SMC manages fan speed automatically"),
+        ("quiet", "Quiet", "Low acoustic profile for light desktop use"),
+        ("balanced", "Balanced", "Default curve balancing acoustics and cooling"),
+        ("performance", "Performance", "Steeper curve for sustained CPU or GPU loads"),
+        ("maximum", "Maximum (100%)", "Runs fans at maximum rated RPM"),
+        ("custom", "Custom Curve", "User-defined temperature-to-effort thresholds"),
+    ]
+
+    private var canMutate: Bool {
+        model.status.daemonConnected && model.status.authorized
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 16) {
+                StatusBanner(model: model)
+                heroFanCard
+
+                if model.status.fans.count > 1 {
+                    multiFanCard
+                }
+
+                thermalSensorsCard
+                profilesCard
+                manualOverrideCard
+            }
+            .padding(20)
+        }
+        .onChange(of: model.status.manualOverrides) { overrides in
+            if let first = overrides.values.first {
+                manualSliderPct = first
+            }
+        }
+    }
+
+    private var heroFanCard: some View {
+        let fan = model.primaryFan
+        let minRpm = fan?.minRpm ?? 790
+        let maxRpm = fan?.maxRpm ?? 1900
+        let pct = fan?.percent ?? 0.0
+
+        return SectionCard(title: fan?.label ?? "Cooling Fan") {
+            VStack(spacing: 12) {
+                HStack {
+                    Text(model.status.machineModel)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text(model.status.daemonConnected ? "Daemon Active (\(model.status.mode.capitalized))" : "Read-Only")
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(
+                            (model.status.daemonConnected ? Color.accentColor : Color.secondary)
+                                .opacity(0.14)
+                        )
+                        .foregroundStyle(model.status.daemonConnected ? Color.accentColor : Color.secondary)
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                }
+
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(fan?.currentRpm.map(String.init) ?? "--")
+                        .font(.system(size: 44, weight: .bold, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(Color.accentColor)
+                    Text("RPM")
+                        .font(.title3.weight(.medium))
+                        .foregroundStyle(.secondary)
+                }
+
+                Text(targetSummary)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+
+                ProgressView(value: clamp(pct / 100.0, min: 0.0, max: 1.0))
+                    .progressViewStyle(.linear)
+
+                HStack {
+                    Text("Min: \(minRpm) RPM")
+                    Spacer()
+                    Text("Driver: \(fan?.driver ?? "applesmc")")
+                    Spacer()
+                    Text("Max: \(maxRpm) RPM")
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private var targetSummary: String {
+        switch model.status.mode {
+        case "firmware":
+            return "Hardware SMC firmware controls speed"
+        case "manual":
+            if let pct = model.status.manualOverrides.values.first, let fan = model.primaryFan {
+                let rpm = percentToRpm(pct, minRpm: fan.minRpm, maxRpm: fan.maxRpm)
+                return String(format: "Manual lock: %.0f%% (%d RPM)", pct, rpm)
+            }
+            return "Manual override active"
+        case "emergency":
+            return "Emergency thermal override: 100%"
+        default:
+            if let pct = model.status.calculatedTargetPct, let rpm = model.status.calculatedTargetRpm {
+                return String(format: "Curve target: %d RPM (%.0f%%)", rpm, pct)
+            }
+            return "Monitoring"
+        }
+    }
+
+    private var multiFanCard: some View {
+        SectionCard(title: "All Cooling Fans") {
+            VStack(spacing: 10) {
+                ForEach(model.status.fans) { fan in
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(fan.label).font(.body.weight(.medium))
+                            Text("\(fan.minRpm)–\(fan.maxRpm) RPM · \(fan.manualMode ? "Manual" : "Firmware")")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        VStack(alignment: .trailing, spacing: 4) {
+                            Text("\(fan.currentRpm.map(String.init) ?? "--") RPM (\(Int(fan.percent.rounded()))%)")
+                                .font(.callout.monospacedDigit().weight(.medium))
+                            ProgressView(value: clamp(fan.percent / 100.0, min: 0.0, max: 1.0))
+                                .frame(width: 120)
+                        }
+                    }
+                    if fan.id != model.status.fans.last?.id {
+                        Divider()
+                    }
+                }
+            }
+        }
+    }
+
+    private var thermalSensorsCard: some View {
+        let temps = model.status.temperatures
+        let sourceBinding = Binding<String>(
+            get: { model.status.sensorSource },
+            set: { model.setSensorSource($0) }
+        )
+
+        return SectionCard(title: "Thermal Sensors", subtitle: "Sensor input driving the active curve") {
+            VStack(spacing: 10) {
+                HStack {
+                    Text("Control Source")
+                    Spacer()
+                    Picker("Control Source", selection: sourceBinding) {
+                        ForEach(model.status.sensorSources) { src in
+                            Text(src.name).tag(src.id)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(maxWidth: 220)
+                    .disabled(!canMutate)
+                }
+
+                Divider()
+
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("CPU")
+                        Text(temps.cpuLabel).font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    TempBadge(temp: temps.cpuTemp)
+                }
+
+                ForEach(temps.gpuTemps) { gpu in
+                    Divider()
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(gpu.name)
+                            Text("AppleSMC diode sensor").font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        TempBadge(temp: gpu.temp)
+                    }
+                }
+
+                Divider()
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Active Control Input").fontWeight(.medium)
+                        Text("Effective temperature used by curve engine").font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    TempBadge(temp: temps.controlTemp)
+                }
+            }
+        }
+    }
+
+    private var profilesCard: some View {
+        let active = model.status.curve.activeProfile
+        let isManual = !model.status.manualOverrides.isEmpty
+
+        return SectionCard(title: "Cooling Profiles") {
+            VStack(spacing: 6) {
+                ForEach(profiles, id: \.key) { item in
+                    let isSelected = (item.key == active) && !isManual
+                    Button {
+                        model.setProfile(item.key)
+                    } label: {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(item.title)
+                                    .font(.body.weight(isSelected ? .semibold : .regular))
+                                Text(item.subtitle)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            if isSelected {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .foregroundStyle(Color.accentColor)
+                            }
+                        }
+                        .padding(.vertical, 6)
+                        .padding(.horizontal, 10)
+                        .background(isSelected ? Color.accentColor.opacity(0.10) : Color.clear)
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!canMutate)
+                }
+            }
+        }
+    }
+
+    private var manualOverrideCard: some View {
+        let isManual = !model.status.manualOverrides.isEmpty
+        let manualToggle = Binding<Bool>(
+            get: { isManual },
+            set: { enabled in
+                if enabled {
+                    model.setManualPercent(fanId: selectedManualFan, percent: manualSliderPct)
+                } else {
+                    model.setProfile(model.status.curve.activeProfile)
+                }
+            }
+        )
+        let fan = model.primaryFan
+        let equivRpm = percentToRpm(manualSliderPct, minRpm: fan?.minRpm ?? 790, maxRpm: fan?.maxRpm ?? 1900)
+
+        return SectionCard(title: "Manual Speed Override", subtitle: "Lock fans to a fixed effort percentage") {
+            VStack(spacing: 12) {
+                Toggle("Lock Fan Speed", isOn: manualToggle)
+                    .disabled(!canMutate)
+
+                if model.status.fans.count > 1 {
+                    HStack {
+                        Text("Target Fan")
+                        Spacer()
+                        Picker("Target Fan", selection: $selectedManualFan) {
+                            Text("All Fans").tag("all")
+                            ForEach(model.status.fans) { f in
+                                Text(f.label).tag(f.id)
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(maxWidth: 200)
+                        .disabled(!canMutate)
+                    }
+                }
+
+                HStack(spacing: 12) {
+                    Slider(value: $manualSliderPct, in: 0...100, step: 1) { editing in
+                        if !editing && isManual {
+                            model.setManualPercent(fanId: selectedManualFan, percent: manualSliderPct)
+                        }
+                    }
+                    .disabled(!canMutate || !isManual)
+
+                    Text("\(Int(manualSliderPct.rounded()))% (\(equivRpm) RPM)")
+                        .font(.callout.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .frame(width: 120, alignment: .trailing)
+                }
+            }
+        }
+    }
+}
