@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Swift Test & Universal Build (macOS 15)
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Validate scripts and LaunchDaemon plist
+        run: |
+          bash -n scripts/*.sh
+          plutil -lint scripts/com.cook0001.thermalctld.plist
+
+      - name: Run Swift XCTest suite
+        run: swift test
+
+      - name: Verify universal release build
+        run: |
+          swift build -c release --arch arm64 --arch x86_64
+          BIN_DIR="$(swift build -c release --arch arm64 --arch x86_64 --show-bin-path)"
+          lipo -archs "$BIN_DIR/ThermalCtlApp"
+          lipo -archs "$BIN_DIR/thermalctld"
+          lipo -archs "$BIN_DIR/thermalctl"

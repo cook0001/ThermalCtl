@@ -1,16 +1,42 @@
 #!/usr/bin/env bash
-# Build release macOS binaries and assemble dist/ThermalCtl.app.
+# Build universal (arm64 + x86_64) ThermalCtl.app, sign with Developer ID when available,
+# and optionally build universal .dmg and .pkg release artifacts (--release).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 DIST_DIR="$REPO_DIR/dist"
 APP_BUNDLE="$DIST_DIR/ThermalCtl.app"
+VERSION="${VERSION:-1.0.0}"
+BUILD_PACKAGES=false
 
-echo "Building ThermalCtl release targets..."
-(cd "$REPO_DIR" && swift build -c release)
+for arg in "$@"; do
+  case "$arg" in
+    --release|--packages)
+      BUILD_PACKAGES=true
+      ;;
+  esac
+done
 
-BIN_DIR="$(cd "$REPO_DIR" && swift build -c release --show-bin-path)"
+echo "==> Building universal (arm64 + x86_64) release targets for ThermalCtl v${VERSION}..."
+(cd "$REPO_DIR" && swift build -c release --arch arm64 --arch x86_64)
+
+BIN_DIR="$(cd "$REPO_DIR" && swift build -c release --arch arm64 --arch x86_64 --show-bin-path)"
+
+for bin in ThermalCtlApp thermalctld thermalctl; do
+  if [ ! -x "$BIN_DIR/$bin" ]; then
+    echo "Missing built binary: $BIN_DIR/$bin" >&2
+    exit 1
+  fi
+  ARCHS="$(lipo -archs "$BIN_DIR/$bin")"
+  echo "  $bin archs: $ARCHS"
+  for req in x86_64 arm64; do
+    if [[ " $ARCHS " != *" $req "* ]]; then
+      echo "Error: $bin is missing required architecture $req" >&2
+      exit 1
+    fi
+  done
+done
 
 rm -rf "$APP_BUNDLE"
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources" "$APP_BUNDLE/Contents/Helpers"
@@ -22,7 +48,7 @@ chmod 0755 "$APP_BUNDLE/Contents/MacOS/ThermalCtlApp" \
            "$APP_BUNDLE/Contents/Helpers/thermalctld" \
            "$APP_BUNDLE/Contents/Helpers/thermalctl"
 
-cat <<'EOF' > "$APP_BUNDLE/Contents/Info.plist"
+cat <<EOF > "$APP_BUNDLE/Contents/Info.plist"
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -44,7 +70,7 @@ cat <<'EOF' > "$APP_BUNDLE/Contents/Info.plist"
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0.0</string>
+    <string>${VERSION}</string>
     <key>CFBundleVersion</key>
     <string>1</string>
     <key>LSMinimumSystemVersion</key>
@@ -152,7 +178,113 @@ SWIFT
 iconutil -c icns "$ICONSET_DIR" -o "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
 rm -rf "$(dirname "$ICONSET_DIR")"
 
-codesign --force --deep --sign - "$APP_BUNDLE" >/dev/null 2>&1 || true
+APP_SIGN_ID="${THERMALCTL_SIGN_IDENTITY:-}"
+SIGN_ARGS=(--force)
+if [ -z "$APP_SIGN_ID" ]; then
+  DEV_ID="$( (security find-identity -v -p codesigning 2>/dev/null || true) | awk -F'"' '/Developer ID Application:/ {print $2; exit}' )"
+  if [ -n "$DEV_ID" ]; then
+    APP_SIGN_ID="$DEV_ID"
+    SIGN_ARGS+=(--options runtime --timestamp)
+  else
+    APP_SIGN_ID="-"
+  fi
+elif [[ "$APP_SIGN_ID" == "Developer ID Application:"* ]]; then
+  SIGN_ARGS+=(--options runtime --timestamp)
+fi
+
+echo "==> Codesigning ThermalCtl.app and helpers with identity: $APP_SIGN_ID"
+codesign "${SIGN_ARGS[@]}" --sign "$APP_SIGN_ID" "$APP_BUNDLE/Contents/Helpers/thermalctld"
+codesign "${SIGN_ARGS[@]}" --sign "$APP_SIGN_ID" "$APP_BUNDLE/Contents/Helpers/thermalctl"
+codesign "${SIGN_ARGS[@]}" --sign "$APP_SIGN_ID" "$APP_BUNDLE"
+codesign --verify --deep --strict --verbose=2 "$APP_BUNDLE"
+
+if [ "$BUILD_PACKAGES" = true ]; then
+  DMG_NAME="ThermalCtl-${VERSION}-mac-universal.dmg"
+  PKG_NAME="ThermalCtl-${VERSION}-mac-universal.pkg"
+  DMG_OUT="$DIST_DIR/$DMG_NAME"
+  PKG_OUT="$DIST_DIR/$PKG_NAME"
+  STAGE_DIR="$(mktemp -d)"
+  trap 'rm -rf "$STAGE_DIR"' EXIT
+
+  echo "==> Creating universal DMG: $DMG_NAME"
+  mkdir -p "$STAGE_DIR/dmg"
+  ditto "$APP_BUNDLE" "$STAGE_DIR/dmg/ThermalCtl.app"
+  ln -s /Applications "$STAGE_DIR/dmg/Applications"
+  rm -f "$DMG_OUT"
+  hdiutil create \
+    -volname "ThermalCtl" \
+    -srcfolder "$STAGE_DIR/dmg" \
+    -ov \
+    -format UDZO \
+    "$DMG_OUT"
+
+  if [[ "$APP_SIGN_ID" == "Developer ID Application:"* ]]; then
+    codesign --force --sign "$APP_SIGN_ID" --timestamp "$DMG_OUT"
+    codesign --verify --verbose=2 "$DMG_OUT"
+  fi
+
+  echo "==> Creating universal PKG installer: $PKG_NAME"
+  PKG_ROOT="$STAGE_DIR/pkg_root"
+  PKG_SCRIPTS="$STAGE_DIR/pkg_scripts"
+  mkdir -p \
+    "$PKG_ROOT/Applications" \
+    "$PKG_ROOT/usr/local/libexec" \
+    "$PKG_ROOT/usr/local/bin" \
+    "$PKG_ROOT/Library/LaunchDaemons" \
+    "$PKG_SCRIPTS"
+
+  ditto "$APP_BUNDLE" "$PKG_ROOT/Applications/ThermalCtl.app"
+  install -m 0755 "$APP_BUNDLE/Contents/Helpers/thermalctld" "$PKG_ROOT/usr/local/libexec/thermalctld"
+  install -m 0755 "$APP_BUNDLE/Contents/Helpers/thermalctl" "$PKG_ROOT/usr/local/bin/thermalctl"
+  install -m 0644 "$SCRIPT_DIR/com.cook0001.thermalctld.plist" "$PKG_ROOT/Library/LaunchDaemons/com.cook0001.thermalctld.plist"
+
+  cat > "$PKG_SCRIPTS/postinstall" <<'EOF'
+#!/bin/sh
+set -e
+install -d -m 0755 -o root -g wheel "/Library/Application Support/ThermalCtl" /var/run/thermalctl
+chown root:wheel /usr/local/libexec/thermalctld /usr/local/bin/thermalctl /Library/LaunchDaemons/com.cook0001.thermalctld.plist
+chmod 0755 /usr/local/libexec/thermalctld /usr/local/bin/thermalctl
+chmod 0644 /Library/LaunchDaemons/com.cook0001.thermalctld.plist
+/bin/launchctl bootout system /Library/LaunchDaemons/com.cook0001.thermalctld.plist 2>/dev/null || true
+/bin/launchctl bootstrap system /Library/LaunchDaemons/com.cook0001.thermalctld.plist
+/bin/launchctl kickstart -k system/com.cook0001.thermalctld || true
+exit 0
+EOF
+  chmod 0755 "$PKG_SCRIPTS/postinstall"
+
+  COMP_PKG="$STAGE_DIR/ThermalCtl-component.pkg"
+  pkgbuild \
+    --root "$PKG_ROOT" \
+    --scripts "$PKG_SCRIPTS" \
+    --identifier "com.cook0001.thermalctl.pkg" \
+    --version "$VERSION" \
+    --install-location "/" \
+    "$COMP_PKG"
+
+  INST_SIGN_ID="${THERMALCTL_INSTALLER_SIGN_IDENTITY:-}"
+  if [ -z "$INST_SIGN_ID" ]; then
+    INST_SIGN_ID="$( (security find-identity -v 2>/dev/null || true) | awk -F'"' '/Developer ID Installer:/ {print $2; exit}' )"
+  fi
+
+  rm -f "$PKG_OUT"
+  if [ -n "$INST_SIGN_ID" ]; then
+    echo "==> Signing PKG installer with identity: $INST_SIGN_ID"
+    productbuild \
+      --package "$COMP_PKG" \
+      --sign "$INST_SIGN_ID" \
+      --timestamp \
+      "$PKG_OUT"
+    pkgutil --check-signature "$PKG_OUT"
+  else
+    productbuild --package "$COMP_PKG" "$PKG_OUT"
+  fi
+
+  (
+    cd "$DIST_DIR"
+    shasum -a 256 "$DMG_NAME" "$PKG_NAME" > SHA256SUMS.txt
+    cat SHA256SUMS.txt
+  )
+fi
 
 echo "Built:  $APP_BUNDLE"
 echo "Daemon: $BIN_DIR/thermalctld"
