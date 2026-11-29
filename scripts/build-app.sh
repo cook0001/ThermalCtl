@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build universal (arm64 + x86_64) ThermalCtl.app, sign with Developer ID when available,
-# and optionally build universal .dmg and .pkg release artifacts (--release).
+# optionally build universal .dmg and .pkg release artifacts (--release), and notarize/staple (--notarize).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -9,14 +9,114 @@ DIST_DIR="$REPO_DIR/dist"
 APP_BUNDLE="$DIST_DIR/ThermalCtl.app"
 VERSION="${VERSION:-1.0.0}"
 BUILD_PACKAGES=false
+NOTARIZE_MODE="auto"
+NOTARY_KEYCHAIN_PROFILE="${NOTARY_KEYCHAIN_PROFILE:-}"
 
-for arg in "$@"; do
-  case "$arg" in
+while [ $# -gt 0 ]; do
+  case "$1" in
     --release|--packages)
       BUILD_PACKAGES=true
       ;;
+    --notarize)
+      NOTARIZE_MODE="require"
+      ;;
+    --no-notarize)
+      NOTARIZE_MODE="skip"
+      ;;
+    --notary-profile)
+      if [ $# -lt 2 ]; then
+        echo "Error: --notary-profile requires a profile name" >&2
+        exit 1
+      fi
+      NOTARY_KEYCHAIN_PROFILE="$2"
+      NOTARIZE_MODE="require"
+      shift
+      ;;
+    --notary-profile=*)
+      NOTARY_KEYCHAIN_PROFILE="${1#*=}"
+      NOTARIZE_MODE="require"
+      ;;
+    -h|--help)
+      cat <<'USAGE'
+Usage: ./scripts/build-app.sh [options]
+
+Options:
+  --release, --packages        Build universal .dmg, .pkg, and SHA256SUMS.txt
+  --notarize                   Require Apple notarization and stapling
+  --notary-profile <profile>   Use a notarytool Keychain profile (implies --notarize)
+  --no-notarize                Skip notarization even if credentials are set
+
+Notarization credentials (checked in order):
+  1. NOTARY_KEYCHAIN_PROFILE (created via: xcrun notarytool store-credentials ...)
+  2. NOTARY_KEY_PATH + NOTARY_KEY_ID (+ optional NOTARY_ISSUER_ID)
+  3. APPLE_ID + APPLE_APP_SPECIFIC_PASSWORD + APPLE_TEAM_ID
+USAGE
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $1" >&2
+      exit 1
+      ;;
   esac
+  shift
 done
+
+NOTARY_AUTH_ARGS=()
+if [ -n "$NOTARY_KEYCHAIN_PROFILE" ]; then
+  NOTARY_AUTH_ARGS=(--keychain-profile "$NOTARY_KEYCHAIN_PROFILE")
+elif [ -n "${NOTARY_KEY_PATH:-}" ] && [ -n "${NOTARY_KEY_ID:-}" ]; then
+  NOTARY_AUTH_ARGS=(--key "$NOTARY_KEY_PATH" --key-id "$NOTARY_KEY_ID")
+  if [ -n "${NOTARY_ISSUER_ID:-}" ]; then
+    NOTARY_AUTH_ARGS+=(--issuer "$NOTARY_ISSUER_ID")
+  fi
+elif [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_APP_SPECIFIC_PASSWORD:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ]; then
+  NOTARY_AUTH_ARGS=(--apple-id "$APPLE_ID" --password "$APPLE_APP_SPECIFIC_PASSWORD" --team-id "$APPLE_TEAM_ID")
+fi
+
+DO_NOTARIZE=false
+if [ "$NOTARIZE_MODE" = "require" ]; then
+  if [ ${#NOTARY_AUTH_ARGS[@]} -eq 0 ]; then
+    cat >&2 <<'ERR'
+Error: --notarize requested, but no Apple notarization credentials are configured.
+Store a Keychain profile once:
+  xcrun notarytool store-credentials "ThermalCtlNotary" --apple-id "YOUR_APPLE_ID" --team-id "YOUR_TEAM_ID"
+Then re-run with:
+  ./scripts/build-app.sh --release --notary-profile "ThermalCtlNotary"
+ERR
+    exit 1
+  fi
+  DO_NOTARIZE=true
+elif [ "$NOTARIZE_MODE" = "auto" ] && [ ${#NOTARY_AUTH_ARGS[@]} -gt 0 ]; then
+  DO_NOTARIZE=true
+fi
+
+notarize_file() {
+  local target="$1"
+  local label="$2"
+  echo "==> Submitting ${label} for Apple notarization..."
+  local submit_json=""
+  if ! submit_json="$(xcrun notarytool submit "$target" ${NOTARY_AUTH_ARGS[@]+"${NOTARY_AUTH_ARGS[@]}"} --wait --output-format json)"; then
+    echo "Notarization submission failed for ${label}." >&2
+    [ -n "$submit_json" ] && echo "$submit_json" >&2
+    exit 1
+  fi
+  local status submission_id
+  status="$(printf '%s' "$submit_json" | plutil -extract status raw - 2>/dev/null || true)"
+  submission_id="$(printf '%s' "$submit_json" | plutil -extract id raw - 2>/dev/null || true)"
+  echo "  Notarization status for ${label}: ${status:-unknown} (id: ${submission_id:-unknown})"
+  if [ "$status" != "Accepted" ]; then
+    echo "Error: Apple notarization did not accept ${label}." >&2
+    if [ -n "$submission_id" ]; then
+      xcrun notarytool log "$submission_id" ${NOTARY_AUTH_ARGS[@]+"${NOTARY_AUTH_ARGS[@]}"} >&2 || true
+    else
+      echo "$submit_json" >&2
+    fi
+    exit 1
+  fi
+}
+
+WORK_DIR="$(mktemp -d)"
+trap 'rm -rf "$WORK_DIR"' EXIT
 
 echo "==> Building universal (arm64 + x86_64) release targets for ThermalCtl v${VERSION}..."
 (cd "$REPO_DIR" && swift build -c release --arch arm64 --arch x86_64)
@@ -81,7 +181,7 @@ cat <<EOF > "$APP_BUNDLE/Contents/Info.plist"
 </plist>
 EOF
 
-ICONSET_DIR="$(mktemp -d)/AppIcon.iconset"
+ICONSET_DIR="$WORK_DIR/AppIcon.iconset"
 mkdir -p "$ICONSET_DIR"
 
 swift - "$ICONSET_DIR" <<'SWIFT'
@@ -176,7 +276,6 @@ for (px, filename) in sizes {
 SWIFT
 
 iconutil -c icns "$ICONSET_DIR" -o "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
-rm -rf "$(dirname "$ICONSET_DIR")"
 
 APP_SIGN_ID="${THERMALCTL_SIGN_IDENTITY:-}"
 SIGN_ARGS=(--force)
@@ -192,19 +291,32 @@ elif [[ "$APP_SIGN_ID" == "Developer ID Application:"* ]]; then
   SIGN_ARGS+=(--options runtime --timestamp)
 fi
 
+if [ "$DO_NOTARIZE" = true ] && [[ "$APP_SIGN_ID" != "Developer ID Application:"* ]]; then
+  echo "Error: Notarization requires a 'Developer ID Application' signing identity (found: $APP_SIGN_ID)." >&2
+  exit 1
+fi
+
 echo "==> Codesigning ThermalCtl.app and helpers with identity: $APP_SIGN_ID"
 codesign "${SIGN_ARGS[@]}" --sign "$APP_SIGN_ID" "$APP_BUNDLE/Contents/Helpers/thermalctld"
 codesign "${SIGN_ARGS[@]}" --sign "$APP_SIGN_ID" "$APP_BUNDLE/Contents/Helpers/thermalctl"
 codesign "${SIGN_ARGS[@]}" --sign "$APP_SIGN_ID" "$APP_BUNDLE"
 codesign --verify --deep --strict --verbose=2 "$APP_BUNDLE"
 
+if [ "$DO_NOTARIZE" = true ]; then
+  APP_ZIP="$WORK_DIR/ThermalCtl.app.zip"
+  ditto -c -k --keepParent "$APP_BUNDLE" "$APP_ZIP"
+  notarize_file "$APP_ZIP" "ThermalCtl.app"
+  xcrun stapler staple "$APP_BUNDLE"
+  xcrun stapler validate "$APP_BUNDLE"
+  spctl -a -vvv -t exec "$APP_BUNDLE"
+fi
+
 if [ "$BUILD_PACKAGES" = true ]; then
   DMG_NAME="ThermalCtl-${VERSION}-mac-universal.dmg"
   PKG_NAME="ThermalCtl-${VERSION}-mac-universal.pkg"
   DMG_OUT="$DIST_DIR/$DMG_NAME"
   PKG_OUT="$DIST_DIR/$PKG_NAME"
-  STAGE_DIR="$(mktemp -d)"
-  trap 'rm -rf "$STAGE_DIR"' EXIT
+  STAGE_DIR="$WORK_DIR/stage"
 
   echo "==> Creating universal DMG: $DMG_NAME"
   mkdir -p "$STAGE_DIR/dmg"
@@ -221,6 +333,13 @@ if [ "$BUILD_PACKAGES" = true ]; then
   if [[ "$APP_SIGN_ID" == "Developer ID Application:"* ]]; then
     codesign --force --sign "$APP_SIGN_ID" --timestamp "$DMG_OUT"
     codesign --verify --verbose=2 "$DMG_OUT"
+  fi
+
+  if [ "$DO_NOTARIZE" = true ]; then
+    notarize_file "$DMG_OUT" "$DMG_NAME"
+    xcrun stapler staple "$DMG_OUT"
+    xcrun stapler validate "$DMG_OUT"
+    spctl -a -vvv -t open --context context:primary-signature "$DMG_OUT"
   fi
 
   echo "==> Creating universal PKG installer: $PKG_NAME"
@@ -266,6 +385,11 @@ EOF
     INST_SIGN_ID="$( (security find-identity -v 2>/dev/null || true) | awk -F'"' '/Developer ID Installer:/ {print $2; exit}' )"
   fi
 
+  if [ "$DO_NOTARIZE" = true ] && [ -z "$INST_SIGN_ID" ]; then
+    echo "Error: Notarizing $PKG_NAME requires a 'Developer ID Installer' signing identity." >&2
+    exit 1
+  fi
+
   rm -f "$PKG_OUT"
   if [ -n "$INST_SIGN_ID" ]; then
     echo "==> Signing PKG installer with identity: $INST_SIGN_ID"
@@ -279,6 +403,14 @@ EOF
     productbuild --package "$COMP_PKG" "$PKG_OUT"
   fi
 
+  if [ "$DO_NOTARIZE" = true ]; then
+    notarize_file "$PKG_OUT" "$PKG_NAME"
+    xcrun stapler staple "$PKG_OUT"
+    xcrun stapler validate "$PKG_OUT"
+    spctl -a -vvv -t install "$PKG_OUT"
+  fi
+
+  # Compute checksums after stapling so hashes match the final distributed artifacts.
   (
     cd "$DIST_DIR"
     shasum -a 256 "$DMG_NAME" "$PKG_NAME" > SHA256SUMS.txt

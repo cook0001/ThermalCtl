@@ -4,17 +4,18 @@ import ThermalCtlCore
 
 @main
 struct ThermalCtlApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var model = ThermalCtlModel()
 
     var body: some Scene {
         Window("ThermalCtl", id: "main") {
-            MainContentView(model: model)
+            MainContentView(model: model, appDelegate: appDelegate)
                 .frame(minWidth: 760, minHeight: 560)
         }
         .defaultSize(width: 880, height: 680)
 
         MenuBarExtra {
-            MenuBarContent(model: model)
+            MenuBarContent(model: model, appDelegate: appDelegate)
         } label: {
             HStack(spacing: 4) {
                 Image(systemName: "fanblades")
@@ -28,6 +29,8 @@ struct ThermalCtlApp: App {
 
 private struct MainContentView: View {
     @ObservedObject var model: ThermalCtlModel
+    let appDelegate: AppDelegate
+    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         NavigationSplitView {
@@ -63,11 +66,20 @@ private struct MainContentView: View {
                 }
             }
         }
+        .onAppear {
+            appDelegate.setOpenMainWindowAction { openWindow(id: "main") }
+        }
+        .background(
+            WindowLifecycleBridge { window in
+                appDelegate.registerMainWindow(window)
+            }
+        )
     }
 }
 
 private struct MenuBarContent: View {
     @ObservedObject var model: ThermalCtlModel
+    let appDelegate: AppDelegate
     @Environment(\.openWindow) private var openWindow
 
     private var canMutate: Bool {
@@ -76,8 +88,8 @@ private struct MenuBarContent: View {
 
     var body: some View {
         Button("Open ThermalCtl") {
-            openWindow(id: "main")
-            NSApp.activate(ignoringOtherApps: true)
+            appDelegate.setOpenMainWindowAction { openWindow(id: "main") }
+            appDelegate.showMainWindow()
         }
 
         Divider()
@@ -123,5 +135,155 @@ private struct MenuBarContent: View {
         case "custom": return "Custom Curve"
         default: return key.capitalized
         }
+    }
+}
+
+@MainActor
+private final class AppDelegate: NSObject, NSApplicationDelegate {
+    private weak var mainWindow: NSWindow?
+    private var observedWindowID: ObjectIdentifier?
+    private var closeObserver: NSObjectProtocol?
+    private var openMainWindowAction: (() -> Void)?
+    private var pendingActivation = false
+
+    func setOpenMainWindowAction(_ action: @escaping () -> Void) {
+        openMainWindowAction = action
+    }
+
+    func registerMainWindow(_ window: NSWindow) {
+        mainWindow = window
+        let id = ObjectIdentifier(window)
+        if observedWindowID != id {
+            if let closeObserver {
+                NotificationCenter.default.removeObserver(closeObserver)
+            }
+            observedWindowID = id
+            closeObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.willCloseNotification,
+                object: window,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.handleMainWindowClosed()
+                }
+            }
+        }
+
+        if pendingActivation {
+            pendingActivation = false
+            ensureRegularPolicy()
+            bringMainWindowToFront(window)
+        } else if window.isVisible {
+            ensureRegularPolicy()
+        }
+    }
+
+    func showMainWindow() {
+        pendingActivation = true
+        ensureRegularPolicy()
+
+        if let openMainWindowAction {
+            openMainWindowAction()
+        } else if let window = mainWindow {
+            bringMainWindowToFront(window)
+        }
+
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            if let window = self.mainWindow {
+                self.pendingActivation = false
+                self.bringMainWindowToFront(window)
+            } else {
+                NSApp.activate(ignoringOtherApps: true)
+            }
+        }
+    }
+
+    private func ensureRegularPolicy() {
+        if NSApp.activationPolicy() != .regular {
+            NSApp.setActivationPolicy(.regular)
+        }
+    }
+
+    private func bringMainWindowToFront(_ window: NSWindow) {
+        if NSApp.isHidden {
+            NSApp.unhide(nil)
+        }
+        if window.isMiniaturized {
+            window.deminiaturize(nil)
+        }
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    private func handleMainWindowClosed() {
+        // Defer one runloop turn so AppKit finishes ordering out the closing window
+        // before switching to accessory mode.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.pendingActivation else { return }
+            let stillOpen = self.mainWindow.map { $0.isVisible || $0.isMiniaturized } ?? false
+            guard !stillOpen else { return }
+            if NSApp.activationPolicy() != .accessory {
+                if NSApp.isActive {
+                    NSApp.hide(nil)
+                }
+                NSApp.setActivationPolicy(.accessory)
+            }
+        }
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        false
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if mainWindow?.isVisible != true {
+            showMainWindow()
+            return false
+        }
+        return true
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        if let closeObserver {
+            NotificationCenter.default.removeObserver(closeObserver)
+            self.closeObserver = nil
+        }
+    }
+}
+
+private struct WindowLifecycleBridge: NSViewRepresentable {
+    let onWindowAttached: (NSWindow) -> Void
+
+    func makeNSView(context: Context) -> WindowObserverView {
+        let view = WindowObserverView()
+        view.onWindowAttached = onWindowAttached
+        return view
+    }
+
+    func updateNSView(_ nsView: WindowObserverView, context: Context) {
+        nsView.onWindowAttached = onWindowAttached
+        nsView.notifyIfWindowChanged()
+    }
+}
+
+private final class WindowObserverView: NSView {
+    var onWindowAttached: ((NSWindow) -> Void)?
+    private var lastWindowID: ObjectIdentifier?
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        notifyIfWindowChanged()
+    }
+
+    func notifyIfWindowChanged() {
+        guard let window else {
+            lastWindowID = nil
+            return
+        }
+        let id = ObjectIdentifier(window)
+        guard id != lastWindowID else { return }
+        lastWindowID = id
+        onWindowAttached?(window)
     }
 }
