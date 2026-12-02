@@ -75,6 +75,14 @@ public final class ConfigStore {
                 cfg.alerts.fanStallRpm = max(0, stall)
             }
         }
+        if let power = obj["power"] as? [String: Any] {
+            if let enabled = power["battery_auto_profile_enabled"] as? Bool {
+                cfg.power.batteryAutoProfileEnabled = enabled
+            }
+            if let prof = power["battery_profile"] as? String, FanProfile.validNames.contains(prof) {
+                cfg.power.batteryProfile = prof
+            }
+        }
 
         let span = max(1.0, Double(maxRpm - minRpm))
         if let rawCurve = obj["custom_curve"] as? [Any], !rawCurve.isEmpty {

@@ -116,6 +116,11 @@ public final class CurveEngine {
         emergencyActive = false
     }
 
+    public func resetForWake() {
+        resetState()
+        tempHistory.removeAll()
+    }
+
     @discardableResult
     public func setProfile(_ name: String) -> Bool {
         guard FanProfile.validNames.contains(name) else { return false }

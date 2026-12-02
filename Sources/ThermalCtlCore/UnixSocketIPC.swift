@@ -1,3 +1,4 @@
+import CSMC
 import Darwin
 import Foundation
 
@@ -15,10 +16,10 @@ public enum SocketPaths {
     }
 
     public static func candidateSockets(explicit: String? = nil) -> [String] {
-        var paths: [String] = []
         if let explicit, !explicit.isEmpty {
-            paths.append(explicit)
+            return [explicit]
         }
+        var paths: [String] = []
         if let env = ProcessInfo.processInfo.environment["THERMALCTL_SOCKET"], !env.isEmpty {
             paths.append(env)
         }
@@ -79,18 +80,20 @@ public enum PeerAuth {
 
 public final class UnixIPCClient: @unchecked Sendable {
     public let socketPath: String?
-    private let errorLock = NSLock()
+    private let lock = NSLock()
+    private let decoder = JSONDecoder()
+    private var readBuffer = [UInt8](repeating: 0, count: 16384)
     private var _lastError: String?
 
     public var lastError: String? {
         get {
-            errorLock.lock()
-            defer { errorLock.unlock() }
+            lock.lock()
+            defer { lock.unlock() }
             return _lastError
         }
         set {
-            errorLock.lock()
-            defer { errorLock.unlock() }
+            lock.lock()
+            defer { lock.unlock() }
             _lastError = newValue
         }
     }
@@ -172,37 +175,49 @@ public final class UnixIPCClient: @unchecked Sendable {
             return nil
         }
 
+        lock.lock()
+        defer { lock.unlock() }
         var responseData = Data()
-        var buffer = [UInt8](repeating: 0, count: 16384)
         while responseData.count < 512 * 1024 {
-            let n = Darwin.read(fd, &buffer, buffer.count)
+            let n = Darwin.read(fd, &readBuffer, readBuffer.count)
             if n <= 0 { break }
-            responseData.append(contentsOf: buffer[0..<n])
-            if buffer[0..<n].contains(0x0A) { break }
+            responseData.append(contentsOf: readBuffer[0..<n])
+            if readBuffer[0..<n].contains(0x0A) { break }
         }
 
         if let nlIndex = responseData.firstIndex(of: 0x0A) {
             responseData = responseData.prefix(upTo: nlIndex)
         }
         guard !responseData.isEmpty else {
-            lastError = "Empty response from daemon"
+            _lastError = "Empty response from daemon"
             return nil
         }
 
         do {
-            let resp = try JSONDecoder().decode(IPCResponse.self, from: responseData)
+            let resp = try decoder.decode(IPCResponse.self, from: responseData)
             if resp.status != "ok" {
-                lastError = resp.message ?? "Daemon returned an error"
+                _lastError = resp.message ?? "Daemon returned an error"
             }
             return resp
         } catch {
-            lastError = "Invalid JSON response: \(error.localizedDescription)"
+            _lastError = "Invalid JSON response: \(error.localizedDescription)"
             return nil
         }
     }
 
-    public func getStatus(fallbackHardware: HardwareBackend? = nil) -> StatusData {
-        if let resp = sendRequest(["action": "status"]), resp.status == "ok", var data = resp.data {
+    public func getStatus(
+        includeSensors: Bool = true,
+        includeHistory: Bool = true,
+        includeConflicts: Bool = true,
+        fallbackHardware: HardwareBackend? = nil
+    ) -> StatusData {
+        let payload: [String: Any] = [
+            "action": "status",
+            "include_sensors": includeSensors,
+            "include_history": includeHistory,
+            "include_conflicts": includeConflicts,
+        ]
+        if let resp = sendRequest(payload), resp.status == "ok", var data = resp.data {
             data.daemonConnected = true
             return data
         }
@@ -218,9 +233,9 @@ public final class UnixIPCClient: @unchecked Sendable {
         )
         engine.setProfile(cfg.activeProfile)
 
-        let temps = hw.getTemperatures(source: cfg.sensorSource)
+        let temps = hw.getTemperatures(source: cfg.sensorSource, includeAllSensors: includeSensors)
         let fans = hw.getFanStatuses()
-        let conflicts = hw.checkConflictingServices(force: false)
+        let conflicts = includeConflicts ? hw.checkConflictingServices(force: false) : []
         let previewPct: Double? = (engine.activeProfile == "firmware")
             ? nil
             : (engine.previewPercent(temp: temps.controlTemp) * 10.0).rounded() / 10.0
@@ -231,12 +246,23 @@ public final class UnixIPCClient: @unchecked Sendable {
             previewRpm = nil
         }
 
+        let powerSrc = (csmc_is_on_battery() == 1) ? "battery" : "ac"
+        let lowPwr = ProcessInfo.processInfo.isLowPowerModeEnabled
         return StatusData(
             platform: hw.platformName,
             machineModel: hw.machineModel,
             daemonConnected: false,
             authorized: false,
             mode: engine.activeProfile == "firmware" ? "firmware" : "curve",
+            powerSource: powerSrc,
+            lowPowerMode: lowPwr,
+            sleepState: "awake",
+            power: PowerStatus(
+                batteryAutoProfileEnabled: cfg.power.batteryAutoProfileEnabled,
+                batteryProfile: cfg.power.batteryProfile,
+                acProfile: cfg.activeProfile,
+                autoProfileActive: false
+            ),
             temperatures: temps,
             fans: fans,
             sensorSource: cfg.sensorSource,
@@ -251,6 +277,44 @@ public final class UnixIPCClient: @unchecked Sendable {
             activeAlerts: [],
             history: []
         )
+    }
+
+    public func getSummary(fallbackHardware: HardwareBackend? = nil) -> SummaryData {
+        if let resp = sendRequest(["action": "summary"]), resp.status == "ok", var summary = resp.summary {
+            summary.daemonConnected = true
+            return summary
+        }
+
+        let hw = fallbackHardware ?? AppleSMCBackend()
+        let cfg = ConfigStore().config
+        let temps = hw.getTemperatures(source: cfg.sensorSource, includeAllSensors: false)
+        let fans = hw.getFanStatuses()
+        let powerSrc = (csmc_is_on_battery() == 1) ? "battery" : "ac"
+        return SummaryData(
+            daemonConnected: false,
+            authorized: false,
+            mode: cfg.activeProfile == "firmware" ? "firmware" : "curve",
+            activeProfile: cfg.activeProfile,
+            powerSource: powerSrc,
+            lowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled,
+            sleepState: "awake",
+            autoProfileActive: false,
+            controlTemp: temps.controlTemp,
+            cpuTemp: temps.cpuTemp,
+            gpuTemps: temps.gpuTemps,
+            fans: fans,
+            manualOverrides: [:],
+            activeAlerts: []
+        )
+    }
+
+    @discardableResult
+    public func setPower(_ power: PowerConfig) -> Bool {
+        let payload: [String: Any] = [
+            "battery_auto_profile_enabled": power.batteryAutoProfileEnabled,
+            "battery_profile": power.batteryProfile,
+        ]
+        return sendRequest(["action": "set_power", "power": payload])?.status == "ok"
     }
 
     @discardableResult

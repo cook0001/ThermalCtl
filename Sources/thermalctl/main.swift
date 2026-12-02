@@ -11,6 +11,7 @@ func printUsage() {
       set-rpm <rpm> [--fan ID]         Lock fan speed to a fixed RPM
       set-percent <0-100> [--fan ID]   Lock fan speed to a percentage
       auto                             Restore hardware firmware fan control
+      check-update [--json]            Check GitHub Releases for a newer stable version
       probe-smc                        Read live AppleSMC fans and temperature sensors directly
     """
     print(usage)
@@ -22,6 +23,10 @@ func formatStatus(_ status: StatusData) -> String {
     lines.append("Host:          \(status.machineModel) (\(status.platform))")
     lines.append("Daemon:        \(daemonState)")
     lines.append("Mode:          \(status.mode) (profile: \(status.curve.activeProfile))")
+    let autoNote = status.power.batteryAutoProfileEnabled
+        ? " | battery auto-profile: \(status.power.batteryProfile)\(status.power.autoProfileActive ? " [active]" : "")"
+        : ""
+    lines.append("Power:         \(status.powerSource)\(status.lowPowerMode ? " (low power)" : "") | sleep: \(status.sleepState)\(autoNote)")
 
     if status.fans.isEmpty {
         lines.append("Fans:          none detected")
@@ -166,6 +171,50 @@ case "auto":
         print("Hardware firmware fan control restored")
     } else {
         fputs("Failed to restore firmware control: \(client.lastError ?? "unknown error")\n", stderr)
+        exit(1)
+    }
+
+case "check-update":
+    let current = AppVersion.current
+    let semaphore = DispatchSemaphore(value: 0)
+    var checkResult: UpdateCheckResult = .failed("Timed out")
+    Task {
+        checkResult = await GitHubUpdateClient().checkForUpdates(currentVersion: current)
+        semaphore.signal()
+    }
+    semaphore.wait()
+
+    switch checkResult {
+    case .upToDate(let ver):
+        if asJSON {
+            print("{\"status\":\"up_to_date\",\"current_version\":\"\(ver)\"}")
+        } else {
+            print("ThermalCtl v\(ver) is up to date.")
+        }
+    case .updateAvailable(let rel):
+        if asJSON {
+            let payload: [String: Any] = [
+                "status": "update_available",
+                "current_version": current,
+                "latest_version": rel.version,
+                "tag_name": rel.tagName,
+                "html_url": rel.htmlURL.absoluteString,
+                "pkg_asset": rel.pkgAssetName ?? "",
+            ]
+            if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]),
+               let str = String(data: data, encoding: .utf8) {
+                print(str)
+            }
+        } else {
+            print("Update available: ThermalCtl v\(rel.version) (current: v\(current))")
+            print("Release page: \(rel.htmlURL.absoluteString)")
+        }
+    case .failed(let msg):
+        if asJSON {
+            print("{\"status\":\"error\",\"message\":\(String(reflecting: msg))}")
+        } else {
+            fputs("Update check failed: \(msg)\n", stderr)
+        }
         exit(1)
     }
 

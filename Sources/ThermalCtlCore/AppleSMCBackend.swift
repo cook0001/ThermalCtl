@@ -8,12 +8,25 @@ public protocol HardwareBackend: AnyObject {
 
     func getFanStatuses() -> [FanStatus]
     func getTemperatures(source: String) -> TemperatureReport
+    func getTemperatures(source: String, includeAllSensors: Bool) -> TemperatureReport
     func getSensorSources(gpuTemps: [GpuReading]) -> [SensorSourceOption]
     @discardableResult func setFanPercent(fanId: String, percent: Double) -> Bool
     @discardableResult func setFanRpm(fanId: String, rpm: Int) -> Bool
     @discardableResult func setFanFirmwareAuto(fanId: String) -> Bool
     func restoreFailsafe()
+    func invalidateWriteCache()
+    func reconnectIfNeeded()
     func checkConflictingServices(force: Bool) -> [String]
+}
+
+public extension HardwareBackend {
+    func getTemperatures(source: String, includeAllSensors: Bool) -> TemperatureReport {
+        getTemperatures(source: source)
+    }
+
+    func invalidateWriteCache() {}
+
+    func reconnectIfNeeded() {}
 }
 
 public struct FanDescriptor: Equatable {
@@ -141,9 +154,15 @@ public final class AppleSMCBackend: HardwareBackend, @unchecked Sendable {
 
     private var conn: io_connect_t = 0
     private var discoveredTempKeys: [(key: String, label: String)] = []
+    private var controlTempKeys: [(key: String, label: String)] = []
+    private var keyInfoCache: [UInt32: SMCKeyData_keyInfo_t] = [:]
+    private var lastFanWrite: [String: (manual: Bool, targetRpm: Int?, writtenAt: Double)] = [:]
     private var conflictsCache: [String] = []
     private var conflictsCheckedAt: Double = 0
     private let lock = NSLock()
+
+    private static let writeVerifyIntervalSec: Double = 15.0
+    private static let conflictsCacheTTL: Double = 60.0
 
     private static let excludedTempKeys: Set<String> = [
         "TC0E", "TC0F", "TC0J", "TC0T", "TCXR", "TCXr",
@@ -219,26 +238,36 @@ public final class AppleSMCBackend: HardwareBackend, @unchecked Sendable {
         return model.isEmpty ? "Apple Mac" : "Apple \(model)"
     }
 
-    private func readKey(_ key: String) -> (type: String, bytes: [UInt8])? {
+    private func keyInfoLocked(_ key: String) -> SMCKeyData_keyInfo_t? {
         guard conn != 0 else { return nil }
+        let fourCC = SMCCodec.fourCC(key)
+        if let cached = keyInfoCache[fourCC] {
+            return cached
+        }
+        var info = SMCKeyData_keyInfo_t()
+        guard csmc_get_key_info(conn, fourCC, &info) == 0 else { return nil }
+        keyInfoCache[fourCC] = info
+        return info
+    }
+
+    private func readKey(_ key: String) -> (type: String, bytes: [UInt8])? {
+        guard conn != 0, var info = keyInfoLocked(key) else { return nil }
         var res = SMCReadResult_t()
-        guard csmc_read_key(conn, SMCCodec.fourCC(key), &res) == 0 else { return nil }
+        guard csmc_read_key_with_info(conn, SMCCodec.fourCC(key), &info, &res) == 0 else { return nil }
         let count = Int(min(res.dataSize, 32))
         let arr: [UInt8] = withUnsafeBytes(of: &res.bytes) { Array($0.prefix(count)) }
         return (SMCCodec.fourCCString(res.dataType), arr)
     }
 
     private func keyInfo(_ key: String) -> (type: String, size: UInt32)? {
-        guard conn != 0 else { return nil }
-        var info = SMCKeyData_keyInfo_t()
-        guard csmc_get_key_info(conn, SMCCodec.fourCC(key), &info) == 0 else { return nil }
+        guard let info = keyInfoLocked(key) else { return nil }
         return (SMCCodec.fourCCString(info.dataType), info.dataSize)
     }
 
     private func writeKey(_ key: String, bytes: [UInt8]) -> Bool {
-        guard conn != 0, !bytes.isEmpty else { return false }
+        guard conn != 0, !bytes.isEmpty, var info = keyInfoLocked(key) else { return false }
         return bytes.withUnsafeBufferPointer { ptr in
-            csmc_write_key(conn, SMCCodec.fourCC(key), ptr.baseAddress, UInt32(bytes.count)) == 0
+            csmc_write_key_with_info(conn, SMCCodec.fourCC(key), &info, ptr.baseAddress, UInt32(bytes.count)) == 0
         }
     }
 
@@ -306,8 +335,25 @@ public final class AppleSMCBackend: HardwareBackend, @unchecked Sendable {
         }
     }
 
+    private static func isControlSensorKey(_ key: String) -> Bool {
+        if key == "TCXc" || key == "TC0D" || key == "TC0P" {
+            return true
+        }
+        if key.hasPrefix("TC") && key.hasSuffix("c") && key != "TCSc" {
+            return true
+        }
+        if key.hasPrefix("Tp") && key != "Tp0T" && key != "Tp0F" {
+            return true
+        }
+        if key == "TG0D" || key == "TG0P" || key == "TG1D" || key == "TG1P" || key.hasPrefix("Tg") {
+            return true
+        }
+        return false
+    }
+
     private func scanTemperatureKeys() {
         discoveredTempKeys = []
+        controlTempKeys = []
         guard let keyCountData = readKey("#KEY"),
               let total = SMCCodec.decodeUInt32(keyCountData.bytes) else {
             return
@@ -342,7 +388,15 @@ public final class AppleSMCBackend: HardwareBackend, @unchecked Sendable {
             }
             guard readTempKey(k) != nil else { continue }
             let label = Self.knownSensorLabels[k] ?? Self.fallbackLabel(for: k)
-            discoveredTempKeys.append((key: k, label: label))
+            let entry = (key: k, label: label)
+            discoveredTempKeys.append(entry)
+            if Self.isControlSensorKey(k) {
+                controlTempKeys.append(entry)
+            }
+        }
+
+        if controlTempKeys.isEmpty, let first = discoveredTempKeys.first {
+            controlTempKeys.append(first)
         }
     }
 
@@ -421,6 +475,10 @@ public final class AppleSMCBackend: HardwareBackend, @unchecked Sendable {
     }
 
     public func getTemperatures(source: String) -> TemperatureReport {
+        getTemperatures(source: source, includeAllSensors: true)
+    }
+
+    public func getTemperatures(source: String, includeAllSensors: Bool) -> TemperatureReport {
         lock.lock()
         defer { lock.unlock() }
 
@@ -428,18 +486,21 @@ public final class AppleSMCBackend: HardwareBackend, @unchecked Sendable {
         var byKey: [String: Double] = [:]
         var cpuCores: [Double] = []
 
-        for entry in discoveredTempKeys {
+        let keysToRead = includeAllSensors ? discoveredTempKeys : controlTempKeys
+        for entry in keysToRead {
             guard let t = readTempKey(entry.key) else { continue }
             byKey[entry.key] = t
-            sensors.append(
-                SensorReading(
-                    id: entry.key,
-                    chip: "AppleSMC",
-                    label: entry.label,
-                    temp: t,
-                    crit: nil
+            if includeAllSensors {
+                sensors.append(
+                    SensorReading(
+                        id: entry.key,
+                        chip: "AppleSMC",
+                        label: entry.label,
+                        temp: t,
+                        crit: nil
+                    )
                 )
-            )
+            }
             if entry.key.hasPrefix("TC"), entry.key.hasSuffix("c"), entry.key != "TCXc", entry.key != "TCSc" {
                 cpuCores.append(t)
             }
@@ -464,9 +525,9 @@ public final class AppleSMCBackend: HardwareBackend, @unchecked Sendable {
             if let asCpu = appleSiliconCpu {
                 cpuTemp = asCpu
                 cpuLabel = "Apple Silicon CPU"
-            } else if let first = sensors.first {
-                cpuTemp = first.temp
-                cpuLabel = first.label
+            } else if let firstKey = byKey.keys.sorted().first, let firstVal = byKey[firstKey] {
+                cpuTemp = firstVal
+                cpuLabel = firstKey
             } else {
                 cpuTemp = 0.0
                 cpuLabel = "Unavailable"
@@ -572,9 +633,45 @@ public final class AppleSMCBackend: HardwareBackend, @unchecked Sendable {
     }
 
     private func applyFanRpmLocked(_ fan: FanDescriptor, rpm: Double) -> Bool {
-        guard setFanManualMode(fan, manual: true) else { return false }
+        let targetInt = Int(rpm.rounded())
+        let now = ProcessInfo.processInfo.systemUptime
+        if let cached = lastFanWrite[fan.id],
+           cached.manual,
+           cached.targetRpm == targetInt,
+           (now - cached.writtenAt) < Self.writeVerifyIntervalSec {
+            return true
+        }
+
+        if let cached = lastFanWrite[fan.id], cached.manual {
+            if (now - cached.writtenAt) >= Self.writeVerifyIntervalSec {
+                if !isFanManual(fan) {
+                    guard setFanManualMode(fan, manual: true) else {
+                        lastFanWrite.removeValue(forKey: fan.id)
+                        return false
+                    }
+                } else if cached.targetRpm == targetInt {
+                    let liveTarget = readRpmKey("F\(fan.index)Tg").map { Int($0.rounded()) }
+                    if liveTarget == targetInt {
+                        lastFanWrite[fan.id] = (manual: true, targetRpm: targetInt, writtenAt: now)
+                        return true
+                    }
+                }
+            }
+        } else {
+            guard setFanManualMode(fan, manual: true) else {
+                lastFanWrite.removeValue(forKey: fan.id)
+                return false
+            }
+        }
+
         let encoded = fan.usesFloatRpm ? SMCCodec.encodeFloat(rpm) : SMCCodec.encodeFPE2(rpm)
-        return writeKey("F\(fan.index)Tg", bytes: encoded)
+        let ok = writeKey("F\(fan.index)Tg", bytes: encoded)
+        if ok {
+            lastFanWrite[fan.id] = (manual: true, targetRpm: targetInt, writtenAt: now)
+        } else {
+            lastFanWrite.removeValue(forKey: fan.id)
+        }
+        return ok
     }
 
     @discardableResult
@@ -584,21 +681,63 @@ public final class AppleSMCBackend: HardwareBackend, @unchecked Sendable {
         guard let fan = fanDescriptors.first(where: { $0.id == fanId }), fan.canWrite else {
             return false
         }
-        return setFanManualMode(fan, manual: false)
+        let now = ProcessInfo.processInfo.systemUptime
+        if let cached = lastFanWrite[fan.id],
+           !cached.manual,
+           (now - cached.writtenAt) < Self.writeVerifyIntervalSec {
+            return true
+        }
+        let ok = setFanManualMode(fan, manual: false)
+        if ok {
+            lastFanWrite[fan.id] = (manual: false, targetRpm: nil, writtenAt: now)
+        } else {
+            lastFanWrite.removeValue(forKey: fan.id)
+        }
+        return ok
     }
 
     public func restoreFailsafe() {
         lock.lock()
         defer { lock.unlock() }
+        let now = ProcessInfo.processInfo.systemUptime
+        lastFanWrite.removeAll()
         for fan in fanDescriptors where fan.canWrite {
-            _ = setFanManualMode(fan, manual: false)
+            if setFanManualMode(fan, manual: false) {
+                lastFanWrite[fan.id] = (manual: false, targetRpm: nil, writtenAt: now)
+            }
+        }
+    }
+
+    public func invalidateWriteCache() {
+        lock.lock()
+        lastFanWrite.removeAll()
+        lock.unlock()
+    }
+
+    public func reconnectIfNeeded() {
+        lock.lock()
+        defer { lock.unlock() }
+        lastFanWrite.removeAll()
+        if conn != 0 && readKey("FNum") != nil {
+            return
+        }
+        if conn != 0 {
+            csmc_close(conn)
+            conn = 0
+        }
+        keyInfoCache.removeAll()
+        var opened: io_connect_t = 0
+        if csmc_open(&opened) == 0 {
+            conn = opened
+            scanFans()
+            scanTemperatureKeys()
         }
     }
 
     public func checkConflictingServices(force: Bool = false) -> [String] {
         lock.lock()
         let now = ProcessInfo.processInfo.systemUptime
-        if !force && (now - conflictsCheckedAt) < 30.0 {
+        if !force && (now - conflictsCheckedAt) < Self.conflictsCacheTTL {
             let cached = conflictsCache
             lock.unlock()
             return cached
@@ -613,19 +752,8 @@ public final class AppleSMCBackend: HardwareBackend, @unchecked Sendable {
         ]
         var found: [String] = []
         for (procName, displayName) in knownApps {
-            let task = Process()
-            task.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
-            task.arguments = ["-x", procName]
-            task.standardOutput = Pipe()
-            task.standardError = Pipe()
-            do {
-                try task.run()
-                task.waitUntilExit()
-                if task.terminationStatus == 0 {
-                    found.append(displayName)
-                }
-            } catch {
-                break
+            if csmc_is_process_running(procName) != 0 {
+                found.append(displayName)
             }
         }
         lock.lock()

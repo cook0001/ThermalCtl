@@ -53,45 +53,115 @@ struct TempBadge: View {
 struct StatusBanner: View {
     @ObservedObject var model: ThermalCtlModel
 
-    private var bannerInfo: (message: String, isCritical: Bool)? {
+    private enum BannerKind {
+        case error(String)
+        case criticalAlert(String)
+        case updateError(String)
+        case updateAvailable(UpdateRelease)
+        case info(String)
+
+        var isCritical: Bool {
+            switch self {
+            case .error, .criticalAlert, .updateError: return true
+            case .updateAvailable, .info: return false
+            }
+        }
+
+        var message: String {
+            switch self {
+            case .error(let msg), .criticalAlert(let msg), .updateError(let msg), .info(let msg):
+                return msg
+            case .updateAvailable(let rel):
+                return "ThermalCtl v\(rel.version) is available."
+            }
+        }
+    }
+
+    private var bannerKind: BannerKind? {
         if let err = model.errorMessage {
-            return (err, true)
+            return .error(err)
         }
         if model.status.alerts.enabled, let alert = model.status.activeAlerts.first {
-            return ("\(alert.title): \(alert.message)", true)
+            return .criticalAlert("\(alert.title): \(alert.message)")
+        }
+        if let uerr = model.updateError {
+            return .updateError(uerr)
+        }
+        if let release = model.availableUpdate, !model.updateBannerDismissed {
+            return .updateAvailable(release)
         }
         if !model.status.conflicts.isEmpty {
-            return ("Conflicting fan utility active: \(model.status.conflicts.joined(separator: ", "))", false)
+            return .info("Conflicting fan utility active: \(model.status.conflicts.joined(separator: ", "))")
         }
         if !model.status.daemonConnected {
-            return ("Daemon not running (read-only SMC mode). Install thermalctld via sudo ./scripts/install-daemon.sh to enable fan control.", false)
+            return .info("Daemon not running (read-only SMC mode). Install thermalctld via sudo ./scripts/install-daemon.sh to enable fan control.")
         }
         if !model.status.authorized {
-            return ("Connected read-only: your account is not authorized to change fan speeds.", false)
+            return .info("Connected read-only: your account is not authorized to change fan speeds.")
         }
         return nil
     }
 
     var body: some View {
-        if let info = bannerInfo {
+        if let kind = bannerKind {
             HStack(spacing: 10) {
-                Image(systemName: info.isCritical ? "exclamationmark.triangle.fill" : "info.circle.fill")
-                    .foregroundStyle(info.isCritical ? Color.red : Color.accentColor)
-                Text(info.message)
+                Image(systemName: kind.isCritical ? "exclamationmark.triangle.fill" : "info.circle.fill")
+                    .foregroundStyle(kind.isCritical ? Color.red : Color.accentColor)
+                Text(kind.message)
                     .font(.callout)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                if model.errorMessage != nil {
+                switch kind {
+                case .error:
                     Button("Dismiss") {
                         model.errorMessage = nil
                     }
                     .buttonStyle(.borderless)
+                case .updateError:
+                    Button("Open Release Page") {
+                        model.openReleasePage()
+                    }
+                    .buttonStyle(.borderless)
+                    Button("Dismiss") {
+                        model.updateError = nil
+                    }
+                    .buttonStyle(.borderless)
+                case .updateAvailable(let release):
+                    if model.isDownloadingUpdate {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text("Verifying...")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        if release.pkgDownloadURL != nil {
+                            Button("Install Update") {
+                                model.downloadAndInstallUpdate()
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                        }
+                        Button("Release Notes") {
+                            model.openReleasePage()
+                        }
+                        .buttonStyle(.borderless)
+                        Button("Skip") {
+                            model.skipAvailableUpdate()
+                        }
+                        .buttonStyle(.borderless)
+                        Button("Later") {
+                            model.dismissUpdateBanner()
+                        }
+                        .buttonStyle(.borderless)
+                    }
+                case .criticalAlert, .info:
+                    EmptyView()
                 }
             }
             .padding(12)
-            .background((info.isCritical ? Color.red : Color.accentColor).opacity(0.10))
+            .background((kind.isCritical ? Color.red : Color.accentColor).opacity(0.10))
             .overlay(
                 RoundedRectangle(cornerRadius: 8)
-                    .stroke((info.isCritical ? Color.red : Color.accentColor).opacity(0.28), lineWidth: 1)
+                    .stroke((kind.isCritical ? Color.red : Color.accentColor).opacity(0.28), lineWidth: 1)
             )
             .clipShape(RoundedRectangle(cornerRadius: 8))
         }
@@ -152,7 +222,11 @@ struct DashboardView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Spacer()
-                    Text(model.status.daemonConnected ? "Daemon Active (\(model.status.mode.capitalized))" : "Read-Only")
+                    let powerTag = model.status.powerSource == "battery" ? "Battery" : "AC"
+                    let statusText = model.status.daemonConnected
+                        ? "Daemon Active (\(model.status.mode.capitalized) · \(powerTag))"
+                        : "Read-Only"
+                    Text(statusText)
                         .font(.caption.weight(.semibold))
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)

@@ -56,12 +56,54 @@ public struct AlertsConfig: Codable, Equatable {
     }
 }
 
+public struct PowerConfig: Codable, Equatable {
+    public var batteryAutoProfileEnabled: Bool
+    public var batteryProfile: String
+
+    enum CodingKeys: String, CodingKey {
+        case batteryAutoProfileEnabled = "battery_auto_profile_enabled"
+        case batteryProfile = "battery_profile"
+    }
+
+    public init(batteryAutoProfileEnabled: Bool = false, batteryProfile: String = "quiet") {
+        self.batteryAutoProfileEnabled = batteryAutoProfileEnabled
+        self.batteryProfile = batteryProfile
+    }
+}
+
+public struct PowerStatus: Codable, Equatable {
+    public var batteryAutoProfileEnabled: Bool
+    public var batteryProfile: String
+    public var acProfile: String
+    public var autoProfileActive: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case batteryAutoProfileEnabled = "battery_auto_profile_enabled"
+        case batteryProfile = "battery_profile"
+        case acProfile = "ac_profile"
+        case autoProfileActive = "auto_profile_active"
+    }
+
+    public init(
+        batteryAutoProfileEnabled: Bool = false,
+        batteryProfile: String = "quiet",
+        acProfile: String = "balanced",
+        autoProfileActive: Bool = false
+    ) {
+        self.batteryAutoProfileEnabled = batteryAutoProfileEnabled
+        self.batteryProfile = batteryProfile
+        self.acProfile = acProfile
+        self.autoProfileActive = autoProfileActive
+    }
+}
+
 public struct ThermalConfig: Codable, Equatable {
     public var version: Int
     public var activeProfile: String
     public var sensorSource: String
     public var tuning: TuningConfig
     public var alerts: AlertsConfig
+    public var power: PowerConfig
     public var customCurve: [[Double]]
 
     enum CodingKeys: String, CodingKey {
@@ -70,26 +112,50 @@ public struct ThermalConfig: Codable, Equatable {
         case sensorSource = "sensor_source"
         case tuning
         case alerts
+        case power
         case customCurve = "custom_curve"
     }
 
     public static let currentVersion = 2
 
+    public init(
+        version: Int = currentVersion,
+        activeProfile: String = "balanced",
+        sensorSource: String = "max",
+        tuning: TuningConfig = TuningConfig(),
+        alerts: AlertsConfig = AlertsConfig(),
+        power: PowerConfig = PowerConfig(),
+        customCurve: [[Double]] = [
+            [40.0, 5.0],
+            [55.0, 19.0],
+            [65.0, 42.0],
+            [75.0, 73.0],
+            [82.0, 100.0],
+        ]
+    ) {
+        self.version = version
+        self.activeProfile = activeProfile
+        self.sensorSource = sensorSource
+        self.tuning = tuning
+        self.alerts = alerts
+        self.power = power
+        self.customCurve = customCurve
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let def = ThermalConfig.defaults
+        self.version = try c.decodeIfPresent(Int.self, forKey: .version) ?? def.version
+        self.activeProfile = try c.decodeIfPresent(String.self, forKey: .activeProfile) ?? def.activeProfile
+        self.sensorSource = try c.decodeIfPresent(String.self, forKey: .sensorSource) ?? def.sensorSource
+        self.tuning = try c.decodeIfPresent(TuningConfig.self, forKey: .tuning) ?? def.tuning
+        self.alerts = try c.decodeIfPresent(AlertsConfig.self, forKey: .alerts) ?? def.alerts
+        self.power = try c.decodeIfPresent(PowerConfig.self, forKey: .power) ?? def.power
+        self.customCurve = try c.decodeIfPresent([[Double]].self, forKey: .customCurve) ?? def.customCurve
+    }
+
     public static var defaults: ThermalConfig {
-        ThermalConfig(
-            version: currentVersion,
-            activeProfile: "balanced",
-            sensorSource: "max",
-            tuning: TuningConfig(),
-            alerts: AlertsConfig(),
-            customCurve: [
-                [40.0, 5.0],
-                [55.0, 19.0],
-                [65.0, 42.0],
-                [75.0, 73.0],
-                [82.0, 100.0],
-            ]
-        )
+        ThermalConfig()
     }
 }
 
@@ -289,6 +355,10 @@ public struct StatusData: Codable, Equatable {
     public var daemonConnected: Bool
     public var authorized: Bool
     public var mode: String
+    public var powerSource: String
+    public var lowPowerMode: Bool
+    public var sleepState: String
+    public var power: PowerStatus
     public var temperatures: TemperatureReport
     public var fans: [FanStatus]
     public var sensorSource: String
@@ -309,6 +379,10 @@ public struct StatusData: Codable, Equatable {
         case daemonConnected = "daemon_connected"
         case authorized
         case mode
+        case powerSource = "power_source"
+        case lowPowerMode = "low_power_mode"
+        case sleepState = "sleep_state"
+        case power
         case temperatures
         case fans
         case sensorSource = "sensor_source"
@@ -323,6 +397,146 @@ public struct StatusData: Codable, Equatable {
         case activeAlerts = "active_alerts"
         case history
     }
+
+    public init(
+        platform: String,
+        machineModel: String,
+        daemonConnected: Bool,
+        authorized: Bool,
+        mode: String,
+        powerSource: String = "ac",
+        lowPowerMode: Bool = false,
+        sleepState: String = "awake",
+        power: PowerStatus = PowerStatus(),
+        temperatures: TemperatureReport,
+        fans: [FanStatus],
+        sensorSource: String,
+        sensorSources: [SensorSourceOption],
+        curve: CurveSnapshot,
+        calculatedTargetPct: Double?,
+        calculatedTargetRpm: Int?,
+        manualOverrides: [String: Double],
+        conflicts: [String],
+        canControl: Bool,
+        alerts: AlertsConfig,
+        activeAlerts: [AlertItem],
+        history: [HistorySample]
+    ) {
+        self.platform = platform
+        self.machineModel = machineModel
+        self.daemonConnected = daemonConnected
+        self.authorized = authorized
+        self.mode = mode
+        self.powerSource = powerSource
+        self.lowPowerMode = lowPowerMode
+        self.sleepState = sleepState
+        self.power = power
+        self.temperatures = temperatures
+        self.fans = fans
+        self.sensorSource = sensorSource
+        self.sensorSources = sensorSources
+        self.curve = curve
+        self.calculatedTargetPct = calculatedTargetPct
+        self.calculatedTargetRpm = calculatedTargetRpm
+        self.manualOverrides = manualOverrides
+        self.conflicts = conflicts
+        self.canControl = canControl
+        self.alerts = alerts
+        self.activeAlerts = activeAlerts
+        self.history = history
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        platform = try c.decode(String.self, forKey: .platform)
+        machineModel = try c.decode(String.self, forKey: .machineModel)
+        daemonConnected = try c.decode(Bool.self, forKey: .daemonConnected)
+        authorized = try c.decode(Bool.self, forKey: .authorized)
+        mode = try c.decode(String.self, forKey: .mode)
+        powerSource = try c.decodeIfPresent(String.self, forKey: .powerSource) ?? "ac"
+        lowPowerMode = try c.decodeIfPresent(Bool.self, forKey: .lowPowerMode) ?? false
+        sleepState = try c.decodeIfPresent(String.self, forKey: .sleepState) ?? "awake"
+        power = try c.decodeIfPresent(PowerStatus.self, forKey: .power) ?? PowerStatus()
+        temperatures = try c.decode(TemperatureReport.self, forKey: .temperatures)
+        fans = try c.decode([FanStatus].self, forKey: .fans)
+        sensorSource = try c.decode(String.self, forKey: .sensorSource)
+        sensorSources = try c.decode([SensorSourceOption].self, forKey: .sensorSources)
+        curve = try c.decode(CurveSnapshot.self, forKey: .curve)
+        calculatedTargetPct = try c.decodeIfPresent(Double.self, forKey: .calculatedTargetPct)
+        calculatedTargetRpm = try c.decodeIfPresent(Int.self, forKey: .calculatedTargetRpm)
+        manualOverrides = try c.decode([String: Double].self, forKey: .manualOverrides)
+        conflicts = try c.decode([String].self, forKey: .conflicts)
+        canControl = try c.decode(Bool.self, forKey: .canControl)
+        alerts = try c.decode(AlertsConfig.self, forKey: .alerts)
+        activeAlerts = try c.decode([AlertItem].self, forKey: .activeAlerts)
+        history = try c.decode([HistorySample].self, forKey: .history)
+    }
+}
+
+public struct SummaryData: Codable, Equatable {
+    public var daemonConnected: Bool
+    public var authorized: Bool
+    public var mode: String
+    public var activeProfile: String
+    public var powerSource: String
+    public var lowPowerMode: Bool
+    public var sleepState: String
+    public var autoProfileActive: Bool
+    public var controlTemp: Double
+    public var cpuTemp: Double
+    public var gpuTemps: [GpuReading]
+    public var fans: [FanStatus]
+    public var manualOverrides: [String: Double]
+    public var activeAlerts: [AlertItem]
+
+    enum CodingKeys: String, CodingKey {
+        case daemonConnected = "daemon_connected"
+        case authorized
+        case mode
+        case activeProfile = "active_profile"
+        case powerSource = "power_source"
+        case lowPowerMode = "low_power_mode"
+        case sleepState = "sleep_state"
+        case autoProfileActive = "auto_profile_active"
+        case controlTemp = "control_temp"
+        case cpuTemp = "cpu_temp"
+        case gpuTemps = "gpu_temps"
+        case fans
+        case manualOverrides = "manual_overrides"
+        case activeAlerts = "active_alerts"
+    }
+
+    public init(
+        daemonConnected: Bool,
+        authorized: Bool,
+        mode: String,
+        activeProfile: String,
+        powerSource: String,
+        lowPowerMode: Bool,
+        sleepState: String,
+        autoProfileActive: Bool,
+        controlTemp: Double,
+        cpuTemp: Double,
+        gpuTemps: [GpuReading],
+        fans: [FanStatus],
+        manualOverrides: [String: Double],
+        activeAlerts: [AlertItem]
+    ) {
+        self.daemonConnected = daemonConnected
+        self.authorized = authorized
+        self.mode = mode
+        self.activeProfile = activeProfile
+        self.powerSource = powerSource
+        self.lowPowerMode = lowPowerMode
+        self.sleepState = sleepState
+        self.autoProfileActive = autoProfileActive
+        self.controlTemp = controlTemp
+        self.cpuTemp = cpuTemp
+        self.gpuTemps = gpuTemps
+        self.fans = fans
+        self.manualOverrides = manualOverrides
+        self.activeAlerts = activeAlerts
+    }
 }
 
 public struct IPCResponse: Codable {
@@ -330,6 +544,7 @@ public struct IPCResponse: Codable {
     public var code: String?
     public var message: String?
     public var data: StatusData?
+    public var summary: SummaryData?
     public var history: [HistorySample]?
     public var activeProfile: String?
     public var mode: String?
@@ -339,6 +554,7 @@ public struct IPCResponse: Codable {
         case code
         case message
         case data
+        case summary
         case history
         case activeProfile = "active_profile"
         case mode

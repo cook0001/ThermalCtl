@@ -23,6 +23,10 @@ private final class MockHardwareBackend: HardwareBackend {
     var cpuTemp: Double = 60.0
     var gpu1Temp: Double = 52.0
     var writeCount: Int = 0
+    var restoreCount: Int = 0
+    var invalidateCount: Int = 0
+    var reconnectCount: Int = 0
+    var lastIncludeAllSensors: Bool?
 
     func getFanStatuses() -> [FanStatus] {
         let pct = (rpmToPercent(Double(currentRpm), minRpm: 790, maxRpm: 1900) * 10.0).rounded() / 10.0
@@ -43,6 +47,11 @@ private final class MockHardwareBackend: HardwareBackend {
     }
 
     func getTemperatures(source: String) -> TemperatureReport {
+        getTemperatures(source: source, includeAllSensors: true)
+    }
+
+    func getTemperatures(source: String, includeAllSensors: Bool) -> TemperatureReport {
+        lastIncludeAllSensors = includeAllSensors
         let gpus = [GpuReading(id: "gpu1", name: "GPU 1 (TG0D)", temp: gpu1Temp)]
         let ctrl: Double
         switch source {
@@ -51,6 +60,12 @@ private final class MockHardwareBackend: HardwareBackend {
         case "average": ctrl = ((cpuTemp + gpu1Temp) / 2.0 * 10.0).rounded() / 10.0
         default: ctrl = max(cpuTemp, gpu1Temp)
         }
+        let sensors = includeAllSensors
+            ? [
+                SensorReading(id: "TCXc", chip: "AppleSMC", label: "CPU PECI", temp: cpuTemp),
+                SensorReading(id: "TG0D", chip: "AppleSMC", label: "GPU 1 Diode", temp: gpu1Temp),
+            ]
+            : []
         return TemperatureReport(
             controlTemp: ctrl,
             source: source,
@@ -58,10 +73,7 @@ private final class MockHardwareBackend: HardwareBackend {
             cpuLabel: "CPU PECI (TCXc)",
             cpuCores: [cpuTemp],
             gpuTemps: gpus,
-            sensors: [
-                SensorReading(id: "TCXc", chip: "AppleSMC", label: "CPU PECI", temp: cpuTemp),
-                SensorReading(id: "TG0D", chip: "AppleSMC", label: "GPU 1 Diode", temp: gpu1Temp),
-            ]
+            sensors: sensors
         )
     }
 
@@ -96,6 +108,15 @@ private final class MockHardwareBackend: HardwareBackend {
 
     func restoreFailsafe() {
         manualMode = false
+        restoreCount += 1
+    }
+
+    func invalidateWriteCache() {
+        invalidateCount += 1
+    }
+
+    func reconnectIfNeeded() {
+        reconnectCount += 1
     }
 
     func checkConflictingServices(force: Bool) -> [String] {
@@ -227,7 +248,7 @@ final class ThermalCtlCoreTests: XCTestCase {
         XCTAssertEqual(denyResp.code, "unauthorized")
 
         let thread = Thread {
-            try? daemon.run()
+            try? daemon.run(enableSystemPowerMonitor: false)
         }
         thread.start()
         for _ in 0..<40 {
@@ -245,6 +266,15 @@ final class ThermalCtlCoreTests: XCTestCase {
         XCTAssertTrue(status.authorized)
         XCTAssertEqual(status.mode, "curve")
 
+        let summary = client.getSummary()
+        XCTAssertTrue(summary.daemonConnected)
+        XCTAssertEqual(summary.mode, "curve")
+
+        let compactStatus = client.getStatus(includeSensors: false, includeHistory: false, includeConflicts: false)
+        XCTAssertTrue(compactStatus.temperatures.sensors.isEmpty)
+        XCTAssertTrue(compactStatus.history.isEmpty)
+        XCTAssertTrue(compactStatus.conflicts.isEmpty)
+
         XCTAssertTrue(client.setManualPercent(fanId: "all", percent: 50.0))
         status = client.getStatus()
         XCTAssertEqual(status.mode, "manual")
@@ -256,9 +286,172 @@ final class ThermalCtlCoreTests: XCTestCase {
         XCTAssertFalse(hw.manualMode)
 
         let beforeWrites = hw.writeCount
-        let disconnectedClient = UnixIPCClient(socketPath: tmpDir.appendingPathComponent("none.sock").path)
+        let missingPath = tmpDir.appendingPathComponent("none.sock").path
+        XCTAssertEqual(SocketPaths.candidateSockets(explicit: missingPath), [missingPath])
+        let disconnectedClient = UnixIPCClient(socketPath: missingPath)
         let fallbackStatus = disconnectedClient.getStatus(fallbackHardware: hw)
         XCTAssertFalse(fallbackStatus.daemonConnected)
         XCTAssertEqual(hw.writeCount, beforeWrites)
+    }
+
+    func testSleepDarkWakePowerAutoProfileAndAdaptiveInterval() throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let sockPath = tmpDir.appendingPathComponent("daemon.sock").path
+        let cfgPath = tmpDir.appendingPathComponent("config.json").path
+        let hw = MockHardwareBackend()
+        hw.cpuTemp = 50.0
+        hw.gpu1Temp = 45.0
+
+        let daemon = DaemonController(
+            socketPath: sockPath,
+            configPath: cfgPath,
+            hardware: hw,
+            initialPowerSource: "ac",
+            initialLowPowerMode: false
+        )
+
+        // Initial AC balanced steady steps
+        daemon.controlStep(now: 10.0)
+        daemon.controlStep(now: 11.0)
+        XCTAssertEqual(hw.lastIncludeAllSensors, false)
+        XCTAssertTrue(hw.manualMode)
+        XCTAssertEqual(daemon.computeControlInterval(now: 11.0), 1.5, accuracy: 0.01)
+
+        // Enable battery auto-profile -> quiet
+        let pwrResp = daemon.handleRequest(
+            Data("{\"action\":\"set_power\",\"power\":{\"battery_auto_profile_enabled\":true,\"battery_profile\":\"quiet\"}}".utf8),
+            authorized: true
+        )
+        let pwrDecoded = try JSONDecoder().decode(IPCResponse.self, from: pwrResp)
+        XCTAssertEqual(pwrDecoded.status, "ok")
+
+        // Transition AC -> Battery switches active profile to quiet while keeping ac_profile=balanced
+        daemon.handlePowerSourceChanged(onBattery: true, lowPowerMode: false)
+        daemon.controlStep(now: 12.0)
+        XCTAssertEqual(daemon.curveEngine.activeProfile, "quiet")
+        XCTAssertEqual(daemon.computeControlInterval(now: 12.0), 2.5, accuracy: 0.01)
+
+        let stResp = daemon.handleRequest(Data("{\"action\":\"status\"}".utf8), authorized: true)
+        let stDecoded = try JSONDecoder().decode(IPCResponse.self, from: stResp)
+        XCTAssertEqual(stDecoded.data?.powerSource, "battery")
+        XCTAssertEqual(stDecoded.data?.power.acProfile, "balanced")
+        XCTAssertTrue(stDecoded.data?.power.autoProfileActive ?? false)
+
+        // Transition Battery -> AC restores balanced
+        daemon.handlePowerSourceChanged(onBattery: false, lowPowerMode: false)
+        XCTAssertEqual(daemon.curveEngine.activeProfile, "balanced")
+
+        // Sleep restores failsafe and pauses control steps
+        let writesBeforeSleep = hw.writeCount
+        daemon.handleSystemWillSleep()
+        XCTAssertFalse(hw.manualMode)
+        XCTAssertEqual(hw.restoreCount, 1)
+        XCTAssertEqual(hw.invalidateCount, 1)
+        XCTAssertEqual(daemon.computeControlInterval(now: 15.0), 30.0, accuracy: 0.01)
+
+        daemon.controlStep(now: 16.0)
+        XCTAssertEqual(hw.writeCount, writesBeforeSleep)
+
+        // Dark Wake stays in firmware auto (unless critical temp)
+        daemon.handleSystemDidWake(isDarkWake: true, onBattery: true, lowPowerMode: false)
+        XCTAssertEqual(hw.reconnectCount, 1)
+        XCTAssertEqual(daemon.computeControlInterval(now: 20.0), 5.0, accuracy: 0.01)
+        daemon.controlStep(now: 20.0)
+        XCTAssertFalse(hw.manualMode)
+
+        // Dark Wake emergency override triggers at >= critTempThreshold
+        hw.cpuTemp = 90.0
+        daemon.controlStep(now: 25.0)
+        XCTAssertTrue(daemon.curveEngine.emergencyActive)
+        XCTAssertTrue(hw.manualMode)
+        XCTAssertEqual(hw.targetRpm, 1900)
+        XCTAssertEqual(daemon.computeControlInterval(now: 25.0), 1.0, accuracy: 0.01)
+
+        // Display Wake returns to normal curve
+        hw.cpuTemp = 50.0
+        daemon.handleDisplayDidWake()
+        daemon.controlStep(now: 30.0)
+        XCTAssertFalse(daemon.curveEngine.emergencyActive)
+        XCTAssertTrue(hw.manualMode)
+    }
+
+    func testUpdaterParsingVerificationAndPreferences() throws {
+        XCTAssertEqual(SemanticVersion("v1.2.3")?.description, "1.2.3")
+        XCTAssertTrue(SemanticVersion("v1.0.1")! > SemanticVersion("1.0.0")!)
+        XCTAssertNil(SemanticVersion("v1.2.0-rc1"))
+
+        XCTAssertTrue(UpdateVerifier.isAllowedURL(URL(string: "https://api.github.com/repos/cook0001/ThermalCtl/releases/latest")!))
+        XCTAssertTrue(UpdateVerifier.isAllowedURL(URL(string: "https://objects.githubusercontent.com/release/pkg")!))
+        XCTAssertFalse(UpdateVerifier.isAllowedURL(URL(string: "http://github.com/cook0001/ThermalCtl")!))
+        XCTAssertFalse(UpdateVerifier.isAllowedURL(URL(string: "https://evil.example.com/pkg")!))
+
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let sampleFile = tmpDir.appendingPathComponent("ThermalCtl-1.1.0-mac-universal.pkg")
+        try Data("sample-pkg-payload".utf8).write(to: sampleFile)
+        let digest = try UpdateVerifier.sha256Hex(fileURL: sampleFile)
+        let sums = UpdateVerifier.parseSHA256Sums("\(digest)  ThermalCtl-1.1.0-mac-universal.pkg\n")
+        XCTAssertEqual(sums["ThermalCtl-1.1.0-mac-universal.pkg"], digest)
+
+        let releaseJSON = """
+        {
+          "tag_name": "v1.1.0",
+          "draft": false,
+          "prerelease": false,
+          "html_url": "https://github.com/cook0001/ThermalCtl/releases/tag/v1.1.0",
+          "body": "Bug fixes and battery improvements.",
+          "assets": [
+            {
+              "name": "ThermalCtl-1.1.0-mac-universal.pkg",
+              "browser_download_url": "https://github.com/cook0001/ThermalCtl/releases/download/v1.1.0/ThermalCtl-1.1.0-mac-universal.pkg"
+            },
+            {
+              "name": "SHA256SUMS.txt",
+              "browser_download_url": "https://github.com/cook0001/ThermalCtl/releases/download/v1.1.0/SHA256SUMS.txt"
+            }
+          ]
+        }
+        """
+        let resNew = GitHubUpdateClient.parseLatestReleaseJSON(Data(releaseJSON.utf8), currentVersion: "1.0.0")
+        if case .updateAvailable(let rel) = resNew {
+            XCTAssertEqual(rel.version, "1.1.0")
+            XCTAssertEqual(rel.pkgAssetName, "ThermalCtl-1.1.0-mac-universal.pkg")
+            XCTAssertNotNil(rel.checksumsURL)
+        } else {
+            XCTFail("Expected updateAvailable, got \(resNew)")
+        }
+
+        let resSame = GitHubUpdateClient.parseLatestReleaseJSON(Data(releaseJSON.utf8), currentVersion: "1.1.0")
+        XCTAssertEqual(resSame, .upToDate(currentVersion: "1.1.0"))
+
+        let preJSON = """
+        {
+          "tag_name": "v2.0.0",
+          "draft": false,
+          "prerelease": true,
+          "html_url": "https://github.com/cook0001/ThermalCtl/releases/tag/v2.0.0",
+          "assets": []
+        }
+        """
+        XCTAssertEqual(
+            GitHubUpdateClient.parseLatestReleaseJSON(Data(preJSON.utf8), currentVersion: "1.0.0"),
+            .upToDate(currentVersion: "1.0.0")
+        )
+
+        let suite = "com.cook0001.thermalctl.tests.\(UUID().uuidString)"
+        let prefs = UpdatePreferences(suiteName: suite)
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        XCTAssertFalse(prefs.autoCheckEnabled)
+        XCTAssertFalse(prefs.shouldRunAutoCheck())
+        prefs.autoCheckEnabled = true
+        XCTAssertTrue(prefs.shouldRunAutoCheck(now: Date(timeIntervalSince1970: 1000)))
+        prefs.lastCheckedAt = Date(timeIntervalSince1970: 1000)
+        XCTAssertFalse(prefs.shouldRunAutoCheck(now: Date(timeIntervalSince1970: 1000 + 3600)))
+        XCTAssertTrue(prefs.shouldRunAutoCheck(now: Date(timeIntervalSince1970: 1000 + 90000)))
     }
 }

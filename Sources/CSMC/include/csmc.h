@@ -53,9 +53,26 @@ typedef struct {
 int csmc_open(io_connect_t *out_conn);
 void csmc_close(io_connect_t conn);
 int csmc_get_key_info(io_connect_t conn, uint32_t key, SMCKeyData_keyInfo_t *out_info);
+int csmc_read_key_with_info(io_connect_t conn, uint32_t key, const SMCKeyData_keyInfo_t *info, SMCReadResult_t *out_result);
+int csmc_write_key_with_info(io_connect_t conn, uint32_t key, const SMCKeyData_keyInfo_t *info, const unsigned char *bytes, uint32_t size);
 int csmc_read_key(io_connect_t conn, uint32_t key, SMCReadResult_t *out_result);
 int csmc_write_key(io_connect_t conn, uint32_t key, const unsigned char *bytes, uint32_t size);
 int csmc_key_at_index(io_connect_t conn, uint32_t index, uint32_t *out_key);
+
+typedef enum {
+    CSMC_POWER_WILL_SLEEP = 1,
+    CSMC_POWER_DID_WAKE = 2,
+    CSMC_POWER_DISPLAY_WAKE = 3,
+    CSMC_POWER_SOURCE_CHANGED = 4
+} CSMCPowerEvent_t;
+
+typedef void (*csmc_power_callback_t)(CSMCPowerEvent_t event, void *context);
+
+int csmc_is_process_running(const char *target_name);
+int csmc_is_on_battery(void);
+int csmc_is_dark_wake(void);
+void *csmc_power_monitor_start(csmc_power_callback_t callback, void *context);
+void csmc_power_monitor_stop(void *handle);
 
 #ifdef __cplusplus
 }

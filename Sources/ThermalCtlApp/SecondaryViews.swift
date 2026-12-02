@@ -134,6 +134,8 @@ struct TuningView: View {
     @State private var alertsEnabled: Bool = true
     @State private var critTemp: Double = 84.0
     @State private var stallRpm: Int = 250
+    @State private var batteryAutoProfile: Bool = false
+    @State private var batteryProfile: String = "quiet"
     @State private var initialized = false
 
     private var canMutate: Bool {
@@ -213,6 +215,31 @@ struct TuningView: View {
                                 Text("\(stallRpm) RPM").monospacedDigit()
                             }
                         }
+                    }
+                }
+
+                SectionCard(
+                    title: "Laptop Power",
+                    subtitle: "Power source: \(model.status.powerSource == "battery" ? "Battery" : "AC Power")\(model.status.lowPowerMode ? " · Low Power Mode" : "")"
+                ) {
+                    VStack(spacing: 12) {
+                        Toggle("Switch Profile on Battery", isOn: $batteryAutoProfile)
+                        Divider()
+                        HStack {
+                            VStack(alignment: .leading) {
+                                Text("Battery Profile")
+                                Text("Automatically applied when running on battery; restores \(model.status.power.acProfile) on AC").font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Picker("Battery Profile", selection: $batteryProfile) {
+                                ForEach(FanProfile.validNames, id: \.self) { name in
+                                    Text(name == "firmware" ? "Firmware Auto" : name.capitalized).tag(name)
+                                }
+                            }
+                            .labelsHidden()
+                            .frame(maxWidth: 180)
+                            .disabled(!batteryAutoProfile)
+                        }
 
                         HStack {
                             Spacer()
@@ -227,6 +254,10 @@ struct TuningView: View {
                                         enabled: alertsEnabled,
                                         critTempThreshold: critTemp,
                                         fanStallRpm: stallRpm
+                                    ),
+                                    power: PowerConfig(
+                                        batteryAutoProfileEnabled: batteryAutoProfile,
+                                        batteryProfile: batteryProfile
                                     )
                                 )
                             }
@@ -234,6 +265,52 @@ struct TuningView: View {
                             .disabled(!canMutate)
                         }
                         .padding(.top, 4)
+                    }
+                }
+
+                SectionCard(
+                    title: "Software Updates",
+                    subtitle: "Current version v\(model.currentVersion) · Stable releases via GitHub"
+                ) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Toggle("Check for Updates Automatically", isOn: $model.autoCheckUpdatesEnabled)
+                        Text("Opt-in background check runs at most once every 24 hours while awake. Updates are never installed automatically.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+
+                        Divider()
+
+                        HStack(spacing: 10) {
+                            Button(model.isCheckingUpdates ? "Checking..." : "Check for Updates") {
+                                model.checkForUpdates(userInitiated: true)
+                            }
+                            .disabled(model.isCheckingUpdates || model.isDownloadingUpdate)
+
+                            if let rel = model.availableUpdate {
+                                if rel.pkgDownloadURL != nil {
+                                    Button(model.isDownloadingUpdate ? "Verifying..." : "Download & Install v\(rel.version)") {
+                                        model.downloadAndInstallUpdate()
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .disabled(model.isDownloadingUpdate)
+                                }
+                                Button("Release Notes") {
+                                    model.openReleasePage()
+                                }
+                            }
+
+                            Spacer()
+
+                            if let statusMsg = model.updateStatusMessage {
+                                Text(statusMsg)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            } else if let checkedAt = model.lastUpdateCheck {
+                                Text("Last checked \(checkedAt.formatted(date: .abbreviated, time: .shortened))")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
                     }
                 }
 
@@ -266,6 +343,9 @@ struct TuningView: View {
         alertsEnabled = a.enabled
         critTemp = a.critTempThreshold
         stallRpm = a.fanStallRpm
+        let p = model.status.power
+        batteryAutoProfile = p.batteryAutoProfileEnabled
+        batteryProfile = p.batteryProfile
     }
 }
 
@@ -311,7 +391,7 @@ struct SensorsView: View {
 
                 SectionCard(
                     title: "AppleSMC Temperature Sensors (\(filteredSensors.count))",
-                    subtitle: "Live sensor readings updated every second"
+                    subtitle: "Live sensor readings updated while Sensors tab is active"
                 ) {
                     TextField("Filter by SMC key or name", text: $filterText)
                         .textFieldStyle(.roundedBorder)

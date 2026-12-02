@@ -15,15 +15,31 @@ struct ThermalCtlApp: App {
         .defaultSize(width: 880, height: 680)
 
         MenuBarExtra {
-            MenuBarContent(model: model, appDelegate: appDelegate)
+            MenuBarContent(
+                state: model.menuBarState,
+                appDelegate: appDelegate,
+                onSelectProfile: { model.setProfile($0) },
+                onCheckUpdates: {
+                    model.checkForUpdates(userInitiated: true)
+                    appDelegate.showMainWindow()
+                }
+            )
         } label: {
-            HStack(spacing: 4) {
-                Image(systemName: "fanblades")
-                Text(model.menuBarTitle)
-                    .monospacedDigit()
-            }
+            MenuBarLabel(state: model.menuBarState)
         }
         .menuBarExtraStyle(.menu)
+    }
+}
+
+private struct MenuBarLabel: View {
+    @ObservedObject var state: MenuBarState
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Image(systemName: "fanblades")
+            Text(state.title)
+                .monospacedDigit()
+        }
     }
 }
 
@@ -68,6 +84,12 @@ private struct MainContentView: View {
         }
         .onAppear {
             appDelegate.setOpenMainWindowAction { openWindow(id: "main") }
+            appDelegate.setVisibilityChangeHandler { [weak model] visible in
+                model?.setMainWindowVisible(visible)
+            }
+        }
+        .onDisappear {
+            model.setMainWindowVisible(false)
         }
         .background(
             WindowLifecycleBridge { window in
@@ -78,12 +100,18 @@ private struct MainContentView: View {
 }
 
 private struct MenuBarContent: View {
-    @ObservedObject var model: ThermalCtlModel
+    @ObservedObject var state: MenuBarState
     let appDelegate: AppDelegate
+    let onSelectProfile: (String) -> Void
+    let onCheckUpdates: () -> Void
     @Environment(\.openWindow) private var openWindow
 
+    private var summary: SummaryData? {
+        state.summary
+    }
+
     private var canMutate: Bool {
-        model.status.daemonConnected && model.status.authorized
+        (summary?.daemonConnected ?? false) && (summary?.authorized ?? false)
     }
 
     var body: some View {
@@ -94,23 +122,29 @@ private struct MenuBarContent: View {
 
         Divider()
 
-        if let fan = model.primaryFan {
+        if let fan = summary?.fans.first {
             Text("Fan: \(fan.currentRpm.map(String.init) ?? "--") RPM (\(Int(fan.percent.rounded()))%)")
         } else {
             Text("Fan: None detected")
         }
-        Text(String(format: "CPU: %.1f °C · Control: %.1f °C", model.status.temperatures.cpuTemp, model.status.temperatures.controlTemp))
-        ForEach(model.status.temperatures.gpuTemps) { gpu in
-            Text(String(format: "%@: %.1f °C", gpu.name, gpu.temp))
+        if let s = summary {
+            Text(String(format: "CPU: %.1f °C · Control: %.1f °C", s.cpuTemp, s.controlTemp))
+            ForEach(s.gpuTemps) { gpu in
+                Text(String(format: "%@: %.1f °C", gpu.name, gpu.temp))
+            }
+            let powerTag = s.powerSource == "battery" ? "Battery" : "AC"
+            Text("Daemon: \(s.daemonConnected ? "Active (\(s.mode) · \(powerTag))" : "Read-Only")")
+        } else {
+            Text("CPU: -- °C · Control: -- °C")
+            Text("Daemon: Connecting...")
         }
-        Text("Daemon: \(model.status.daemonConnected ? "Active (\(model.status.mode))" : "Read-Only")")
 
         Divider()
 
         ForEach(FanProfile.validNames, id: \.self) { name in
-            let isSelected = model.status.curve.activeProfile == name && model.status.manualOverrides.isEmpty
+            let isSelected = (summary?.activeProfile == name) && (summary?.manualOverrides.isEmpty ?? true)
             Button {
-                model.setProfile(name)
+                onSelectProfile(name)
             } label: {
                 if isSelected {
                     Label(displayName(name), systemImage: "checkmark")
@@ -122,6 +156,11 @@ private struct MenuBarContent: View {
         }
 
         Divider()
+
+        Button(state.availableUpdateVersion.map { "Update Available (v\($0))..." } ?? "Check for Updates...") {
+            appDelegate.setOpenMainWindowAction { openWindow(id: "main") }
+            onCheckUpdates()
+        }
 
         Button("Quit ThermalCtl") {
             NSApp.terminate(nil)
@@ -142,23 +181,35 @@ private struct MenuBarContent: View {
 private final class AppDelegate: NSObject, NSApplicationDelegate {
     private weak var mainWindow: NSWindow?
     private var observedWindowID: ObjectIdentifier?
-    private var closeObserver: NSObjectProtocol?
+    private var windowObservers: [NSObjectProtocol] = []
     private var openMainWindowAction: (() -> Void)?
+    private var visibilityChangeHandler: ((Bool) -> Void)?
     private var pendingActivation = false
 
     func setOpenMainWindowAction(_ action: @escaping () -> Void) {
         openMainWindowAction = action
     }
 
+    func setVisibilityChangeHandler(_ handler: @escaping (Bool) -> Void) {
+        visibilityChangeHandler = handler
+        if let mainWindow {
+            let visible = mainWindow.isVisible && !mainWindow.isMiniaturized && mainWindow.occlusionState.contains(.visible)
+            handler(visible)
+        }
+    }
+
     func registerMainWindow(_ window: NSWindow) {
         mainWindow = window
         let id = ObjectIdentifier(window)
         if observedWindowID != id {
-            if let closeObserver {
-                NotificationCenter.default.removeObserver(closeObserver)
+            for obs in windowObservers {
+                NotificationCenter.default.removeObserver(obs)
             }
+            windowObservers.removeAll()
             observedWindowID = id
-            closeObserver = NotificationCenter.default.addObserver(
+
+            let nc = NotificationCenter.default
+            windowObservers.append(nc.addObserver(
                 forName: NSWindow.willCloseNotification,
                 object: window,
                 queue: .main
@@ -166,6 +217,21 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
                 Task { @MainActor [weak self] in
                     self?.handleMainWindowClosed()
                 }
+            })
+            for name in [
+                NSWindow.didChangeOcclusionStateNotification,
+                NSWindow.willMiniaturizeNotification,
+                NSWindow.didDeminiaturizeNotification,
+            ] {
+                windowObservers.append(nc.addObserver(
+                    forName: name,
+                    object: window,
+                    queue: .main
+                ) { [weak self] _ in
+                    Task { @MainActor [weak self] in
+                        self?.updateWindowVisibility()
+                    }
+                })
             }
         }
 
@@ -176,6 +242,16 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         } else if window.isVisible {
             ensureRegularPolicy()
         }
+        updateWindowVisibility()
+    }
+
+    private func updateWindowVisibility() {
+        guard let window = mainWindow else {
+            visibilityChangeHandler?(false)
+            return
+        }
+        let visible = window.isVisible && !window.isMiniaturized && window.occlusionState.contains(.visible)
+        visibilityChangeHandler?(visible)
     }
 
     func showMainWindow() {
@@ -217,6 +293,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func handleMainWindowClosed() {
+        visibilityChangeHandler?(false)
         // Defer one runloop turn so AppKit finishes ordering out the closing window
         // before switching to accessory mode.
         DispatchQueue.main.async { [weak self] in
@@ -245,10 +322,10 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        if let closeObserver {
-            NotificationCenter.default.removeObserver(closeObserver)
-            self.closeObserver = nil
+        for obs in windowObservers {
+            NotificationCenter.default.removeObserver(obs)
         }
+        windowObservers.removeAll()
     }
 }
 
