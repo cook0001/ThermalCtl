@@ -24,6 +24,7 @@ private func daemonPowerCallback(_ event: CSMCPowerEvent_t, _ context: UnsafeMut
 public final class DaemonController {
     private static let readOnlyActions: Set<String> = ["status", "summary", "get_history"]
     private static let maxRequestBytes = 65536
+    private static let stallConfirmSamples = 3
 
     public let hardware: HardwareBackend
     public let configStore: ConfigStore
@@ -42,6 +43,7 @@ public final class DaemonController {
     private var activeAlerts: [AlertItem] = []
     private var history: [HistorySample] = []
     private var lastFanTargetsRpm: [String: Int] = [:]
+    private var consecutiveStallSamples: [String: Int] = [:]
     private var lastCritLogTime: Double = 0
     private var lastStallLogTime: Double = 0
 
@@ -132,6 +134,7 @@ public final class DaemonController {
     public func handleSystemWillSleep() {
         lock.lock()
         sleepState = "sleeping"
+        consecutiveStallSamples.removeAll()
         hardware.restoreFailsafe()
         hardware.invalidateWriteCache()
         lock.unlock()
@@ -144,6 +147,7 @@ public final class DaemonController {
         lowPowerMode: Bool? = nil
     ) {
         lock.lock()
+        consecutiveStallSamples.removeAll()
         hardware.reconnectIfNeeded()
         hardware.invalidateWriteCache()
         curveEngine.resetForWake()
@@ -295,6 +299,7 @@ public final class DaemonController {
 
     private func checkAlertsLocked(temps: TemperatureReport, fans: [FanStatus], now: Double) {
         guard alertsConfig.enabled else {
+            consecutiveStallSamples.removeAll()
             activeAlerts = []
             return
         }
@@ -326,6 +331,12 @@ public final class DaemonController {
                       let expected = lastFanTargetsRpm[fan.id] ?? fan.targetRpm,
                       expected > stallRpm,
                       curr < stallRpm else {
+                    consecutiveStallSamples[fan.id] = 0
+                    continue
+                }
+                let samples = (consecutiveStallSamples[fan.id] ?? 0) + 1
+                consecutiveStallSamples[fan.id] = samples
+                guard samples >= Self.stallConfirmSamples else {
                     continue
                 }
                 nextAlerts.append(
@@ -341,6 +352,8 @@ public final class DaemonController {
                     fputs("[thermalctld] Fan stall on \(fan.id): \(curr) RPM\n", stderr)
                 }
             }
+        } else {
+            consecutiveStallSamples.removeAll()
         }
 
         activeAlerts = nextAlerts

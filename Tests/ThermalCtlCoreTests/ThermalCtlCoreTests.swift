@@ -378,6 +378,61 @@ final class ThermalCtlCoreTests: XCTestCase {
         XCTAssertTrue(hw.manualMode)
     }
 
+    func testFanStallAlertRequiresConsecutiveSamplesAndResetsOnRecovery() throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let sockPath = tmpDir.appendingPathComponent("daemon.sock").path
+        let cfgPath = tmpDir.appendingPathComponent("config.json").path
+        let hw = MockHardwareBackend()
+        hw.cpuTemp = 55.0
+        hw.gpu1Temp = 50.0
+        let daemon = DaemonController(socketPath: sockPath, configPath: cfgPath, hardware: hw)
+
+        func activeAlertTypes() throws -> [String] {
+            let raw = daemon.handleRequest(Data("{\"action\":\"summary\"}".utf8), authorized: true)
+            let decoded = try JSONDecoder().decode(IPCResponse.self, from: raw)
+            return decoded.summary?.activeAlerts.map(\.type) ?? []
+        }
+
+        // Transient 0 RPM glitches below 3 consecutive samples must not alert.
+        hw.currentRpm = 0
+        daemon.controlStep(now: 100.0)
+        XCTAssertEqual(try activeAlertTypes(), [])
+        daemon.controlStep(now: 101.0)
+        XCTAssertEqual(try activeAlertTypes(), [])
+
+        // Recovery resets the streak.
+        hw.currentRpm = 1200
+        daemon.controlStep(now: 102.0)
+        XCTAssertEqual(try activeAlertTypes(), [])
+
+        hw.currentRpm = 0
+        daemon.controlStep(now: 103.0)
+        XCTAssertEqual(try activeAlertTypes(), [])
+        daemon.controlStep(now: 104.0)
+        XCTAssertEqual(try activeAlertTypes(), [])
+
+        // Third consecutive stalled sample raises the alert.
+        daemon.controlStep(now: 105.0)
+        XCTAssertEqual(try activeAlertTypes(), ["fan_stall"])
+
+        // Recovery clears the alert immediately.
+        hw.currentRpm = 1250
+        daemon.controlStep(now: 106.0)
+        XCTAssertEqual(try activeAlertTypes(), [])
+
+        // Sleep/wake resets partial streaks.
+        hw.currentRpm = 0
+        daemon.controlStep(now: 107.0)
+        daemon.controlStep(now: 108.0)
+        daemon.handleSystemWillSleep()
+        daemon.handleSystemDidWake(isDarkWake: false)
+        daemon.controlStep(now: 110.0)
+        XCTAssertEqual(try activeAlertTypes(), [])
+    }
+
     func testUpdaterParsingVerificationAndPreferences() throws {
         XCTAssertEqual(SemanticVersion("v1.2.3")?.description, "1.2.3")
         XCTAssertTrue(SemanticVersion("v1.0.1")! > SemanticVersion("1.0.0")!)
