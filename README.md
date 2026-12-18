@@ -65,6 +65,10 @@ sudo ./scripts/uninstall-daemon.sh
 swift test
 ```
 
+## Support
+
+Optional support is welcome via [GitHub Sponsors](https://github.com/sponsors/cook0001) or [Ko-fi](https://ko-fi.com/patchcraft).
+
 ## License
 
 BSD-3-Clause
