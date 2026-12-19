@@ -193,6 +193,13 @@ public enum UpdateVerifier {
         return host.hasSuffix(".githubusercontent.com")
     }
 
+    public static func isAllowedMetadataURL(_ url: URL) -> Bool {
+        if isAllowedURL(url) {
+            return true
+        }
+        return url.scheme?.lowercased() == "https" && url.host?.lowercased() == "updates.patchcraft.dev"
+    }
+
     public static func parseSHA256Sums(_ text: String) -> [String: String] {
         var result: [String: String] = [:]
         for rawLine in text.split(whereSeparator: \.isNewline) {
@@ -258,16 +265,20 @@ public enum UpdateVerifier {
 }
 
 public final class GitHubUpdateClient: @unchecked Sendable {
+    public static let proxyLatestReleaseURL = URL(string: "https://updates.patchcraft.dev/thermalctl/releases/latest")!
     public static let defaultLatestReleaseURL = URL(string: "https://api.github.com/repos/cook0001/ThermalCtl/releases/latest")!
 
     private let latestReleaseURL: URL
+    private let fallbackReleaseURL: URL?
     private let session: URLSession
 
     public init(
-        latestReleaseURL: URL = GitHubUpdateClient.defaultLatestReleaseURL,
+        latestReleaseURL: URL = GitHubUpdateClient.proxyLatestReleaseURL,
+        fallbackReleaseURL: URL? = GitHubUpdateClient.defaultLatestReleaseURL,
         session: URLSession? = nil
     ) {
         self.latestReleaseURL = latestReleaseURL
+        self.fallbackReleaseURL = (fallbackReleaseURL == latestReleaseURL) ? nil : fallbackReleaseURL
         if let session {
             self.session = session
         } else {
@@ -337,21 +348,31 @@ public final class GitHubUpdateClient: @unchecked Sendable {
     }
 
     public func checkForUpdates(currentVersion: String = AppVersion.currentAppVersion()) async -> UpdateCheckResult {
-        guard UpdateVerifier.isAllowedURL(latestReleaseURL) else {
-            return .failed("Disallowed update endpoint")
+        var candidates: [URL] = [latestReleaseURL]
+        if let fallbackReleaseURL {
+            candidates.append(fallbackReleaseURL)
         }
-        var req = URLRequest(url: latestReleaseURL)
-        req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-        req.setValue("ThermalCtl/\(currentVersion)", forHTTPHeaderField: "User-Agent")
-        do {
-            let (data, response) = try await session.data(for: req)
-            if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-                return .failed("GitHub API returned HTTP \(http.statusCode)")
+        var lastError = "Disallowed update endpoint"
+        for endpoint in candidates {
+            guard UpdateVerifier.isAllowedMetadataURL(endpoint) else {
+                lastError = "Disallowed update endpoint"
+                continue
             }
-            return Self.parseLatestReleaseJSON(data, currentVersion: currentVersion)
-        } catch {
-            return .failed(error.localizedDescription)
+            var req = URLRequest(url: endpoint)
+            req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+            req.setValue("ThermalCtl/\(currentVersion)", forHTTPHeaderField: "User-Agent")
+            do {
+                let (data, response) = try await session.data(for: req)
+                if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                    lastError = "Update endpoint returned HTTP \(http.statusCode)"
+                    continue
+                }
+                return Self.parseLatestReleaseJSON(data, currentVersion: currentVersion)
+            } catch {
+                lastError = error.localizedDescription
+            }
         }
+        return .failed(lastError)
     }
 
     public func downloadAndVerifyPackage(
