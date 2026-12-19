@@ -2,7 +2,7 @@ import CryptoKit
 import Foundation
 
 public enum AppVersion {
-    public static let current = "1.1.1"
+    public static let current = "1.1.2"
 
     public static func currentAppVersion(bundle: Bundle = .main) -> String {
         if let ver = bundle.infoDictionary?["CFBundleShortVersionString"] as? String,
