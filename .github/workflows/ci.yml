@@ -31,12 +31,12 @@ jobs:
           plutil -lint scripts/com.cook0001.thermalctld.plist
 
       - name: Run Swift XCTest suite
-        run: swift test
+        run: swift test -Xcc -Wall -Xcc -Wextra -Xcc -Werror
 
       - name: Verify universal release build
         run: |
-          swift build -c release --arch arm64 --arch x86_64
-          BIN_DIR="$(swift build -c release --arch arm64 --arch x86_64 --show-bin-path)"
+          swift build -c release --arch arm64 --arch x86_64 -Xcc -Wall -Xcc -Wextra -Xcc -Werror
+          BIN_DIR="$(swift build -c release --arch arm64 --arch x86_64 -Xcc -Wall -Xcc -Wextra -Xcc -Werror --show-bin-path)"
           lipo -archs "$BIN_DIR/ThermalCtlApp"
           lipo -archs "$BIN_DIR/thermalctld"
           lipo -archs "$BIN_DIR/thermalctl"
