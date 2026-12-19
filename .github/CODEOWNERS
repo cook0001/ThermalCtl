@@ -1,0 +1,8 @@
+# Require maintainer review for agent policy files, SMC/daemon/app code, scripts, CI, and tests.
+/AGENTS.md @cook0001
+/CLAUDE.md @cook0001
+/.github/ @cook0001
+/Package.swift @cook0001
+/Sources/ @cook0001
+/Tests/ @cook0001
+/scripts/ @cook0001
