@@ -67,7 +67,7 @@ swift test
 
 ## Support
 
-Optional support is welcome via [GitHub Sponsors](https://github.com/sponsors/cook0001) or [Ko-fi](https://ko-fi.com/patchcraft).
+Development is funded through [GitHub Sponsors](https://github.com/sponsors/cook0001) and [Ko-fi](https://ko-fi.com/patchcraft).
 
 ## License
 
