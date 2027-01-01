@@ -177,11 +177,13 @@ public final class AppleSMCBackend: HardwareBackend, @unchecked Sendable {
     private var controlTempKeys: [(key: String, label: String)] = []
     private var keyInfoCache: [UInt32: SMCKeyData_keyInfo_t] = [:]
     private var lastFanWrite: [String: (manual: Bool, targetRpm: Int?, writtenAt: Double)] = [:]
+    private var lastReconnectAttemptAt: Double = 0
     private var conflictsCache: [String] = []
     private var conflictsCheckedAt: Double = 0
     private let lock = NSLock()
 
     private static let writeVerifyIntervalSec: Double = 15.0
+    private static let reconnectThrottleSec: Double = 5.0
     private static let conflictsCacheTTL: Double = 60.0
 
     private static let excludedTempKeys: Set<String> = [
@@ -467,6 +469,20 @@ public final class AppleSMCBackend: HardwareBackend, @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
 
+        if conn == 0 {
+            attemptReconnectLocked(force: false)
+        }
+
+        let statuses = readFanStatusesLocked()
+        if conn != 0 && !fanDescriptors.isEmpty && statuses.allSatisfy({ $0.currentRpm == nil && $0.targetRpm == nil }) {
+            if attemptReconnectLocked(force: false) {
+                return readFanStatusesLocked()
+            }
+        }
+        return statuses
+    }
+
+    private func readFanStatusesLocked() -> [FanStatus] {
         return fanDescriptors.map { fan in
             let curr = readRpmKey("F\(fan.index)Ac").map { Int($0.rounded()) }
             let tgt = readRpmKey("F\(fan.index)Tg").map { Int($0.rounded()) }
@@ -502,28 +518,13 @@ public final class AppleSMCBackend: HardwareBackend, @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
 
-        var sensors: [SensorReading] = []
-        var byKey: [String: Double] = [:]
-        var cpuCores: [Double] = []
+        if conn == 0 {
+            attemptReconnectLocked(force: false)
+        }
 
-        let keysToRead = includeAllSensors ? discoveredTempKeys : controlTempKeys
-        for entry in keysToRead {
-            guard let t = readTempKey(entry.key) else { continue }
-            byKey[entry.key] = t
-            if includeAllSensors {
-                sensors.append(
-                    SensorReading(
-                        id: entry.key,
-                        chip: "AppleSMC",
-                        label: entry.label,
-                        temp: t,
-                        crit: nil
-                    )
-                )
-            }
-            if entry.key.hasPrefix("TC"), entry.key.hasSuffix("c"), entry.key != "TCXc", entry.key != "TCSc" {
-                cpuCores.append(t)
-            }
+        var (sensors, byKey, cpuCores) = readTemperaturesLocked(includeAllSensors: includeAllSensors)
+        if byKey.isEmpty && conn != 0 && attemptReconnectLocked(force: false) {
+            (sensors, byKey, cpuCores) = readTemperaturesLocked(includeAllSensors: includeAllSensors)
         }
 
         let cpuTemp: Double
@@ -594,6 +595,35 @@ public final class AppleSMCBackend: HardwareBackend, @unchecked Sendable {
             gpuTemps: gpuTemps,
             sensors: sensors
         )
+    }
+
+    private func readTemperaturesLocked(
+        includeAllSensors: Bool
+    ) -> (sensors: [SensorReading], byKey: [String: Double], cpuCores: [Double]) {
+        var sensors: [SensorReading] = []
+        var byKey: [String: Double] = [:]
+        var cpuCores: [Double] = []
+
+        let keysToRead = includeAllSensors ? discoveredTempKeys : controlTempKeys
+        for entry in keysToRead {
+            guard let t = readTempKey(entry.key) else { continue }
+            byKey[entry.key] = t
+            if includeAllSensors {
+                sensors.append(
+                    SensorReading(
+                        id: entry.key,
+                        chip: "AppleSMC",
+                        label: entry.label,
+                        temp: t,
+                        crit: nil
+                    )
+                )
+            }
+            if entry.key.hasPrefix("TC"), entry.key.hasSuffix("c"), entry.key != "TCXc", entry.key != "TCSc" {
+                cpuCores.append(t)
+            }
+        }
+        return (sensors, byKey, cpuCores)
     }
 
     public func getSensorSources(gpuTemps: [GpuReading]) -> [SensorSourceOption] {
@@ -737,9 +767,19 @@ public final class AppleSMCBackend: HardwareBackend, @unchecked Sendable {
     public func reconnectIfNeeded() {
         lock.lock()
         defer { lock.unlock() }
+        _ = attemptReconnectLocked(force: true)
+    }
+
+    @discardableResult
+    private func attemptReconnectLocked(force: Bool) -> Bool {
+        let now = ProcessInfo.processInfo.systemUptime
+        if !force && lastReconnectAttemptAt > 0 && (now - lastReconnectAttemptAt) < Self.reconnectThrottleSec {
+            return false
+        }
+        lastReconnectAttemptAt = now
         lastFanWrite.removeAll()
         if conn != 0 && readKey("FNum") != nil {
-            return
+            return false
         }
         if conn != 0 {
             csmc_close(conn)
@@ -751,7 +791,9 @@ public final class AppleSMCBackend: HardwareBackend, @unchecked Sendable {
             conn = opened
             scanFans()
             scanTemperatureKeys()
+            return true
         }
+        return false
     }
 
     public func checkConflictingServices(force: Bool = false) -> [String] {

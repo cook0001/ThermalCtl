@@ -272,39 +272,47 @@ static int read_int_pm_prop(io_service_t service, CFStringRef dict_key, CFString
 }
 
 int csmc_is_dark_wake(void) {
-    io_service_t wrangler = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IODisplayWrangler"));
-    if (wrangler) {
-        int dev_state = -1;
-        int ok = read_int_pm_prop(wrangler, CFSTR("IOPowerManagement"), CFSTR("DevicePowerState"), &dev_state);
-        IOObjectRelease(wrangler);
-        if (ok) {
-            return dev_state < 4 ? 1 : 0;
-        }
-    }
-
     io_service_t root = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"));
     if (!root) {
         return 0;
     }
+
     int cur_state = -1;
     if (read_int_pm_prop(root, CFSTR("IOPowerManagement"), CFSTR("CurrentPowerState"), &cur_state) && cur_state < 4) {
         IOObjectRelease(root);
         return 1;
     }
-    int is_dark = 0;
+
+    int wake_is_dark = 0;
     CFTypeRef wake_type = IORegistryEntryCreateCFProperty(root, CFSTR("Wake Type"), kCFAllocatorDefault, 0);
     if (wake_type) {
         if (CFGetTypeID(wake_type) == CFStringGetTypeID()) {
             CFStringRef s = (CFStringRef)wake_type;
             if (CFStringFind(s, CFSTR("DarkWake"), kCFCompareCaseInsensitive).location != kCFNotFound ||
                 CFStringFind(s, CFSTR("Maintenance"), kCFCompareCaseInsensitive).location != kCFNotFound) {
-                is_dark = 1;
+                wake_is_dark = 1;
             }
         }
         CFRelease(wake_type);
     }
     IOObjectRelease(root);
-    return is_dark;
+
+    if (!wake_is_dark) {
+        return 0;
+    }
+
+    // If Wake Type still reports DarkWake/Maintenance after a later promotion to full wake,
+    // check IODisplayWrangler (Intel) to confirm whether the display has powered on.
+    io_service_t wrangler = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IODisplayWrangler"));
+    if (wrangler) {
+        int dev_state = -1;
+        int ok = read_int_pm_prop(wrangler, CFSTR("IOPowerManagement"), CFSTR("DevicePowerState"), &dev_state);
+        IOObjectRelease(wrangler);
+        if (ok && dev_state >= 4) {
+            return 0;
+        }
+    }
+    return 1;
 }
 
 typedef struct {
@@ -315,6 +323,7 @@ typedef struct {
     io_service_t displayService;
     dispatch_queue_t queue;
     int psNotifyToken;
+    int displayNotifyToken;
     csmc_power_callback_t callback;
     void *context;
 } CSMCPowerMonitor;
@@ -335,6 +344,7 @@ static void csmc_power_callback(void *refcon, io_service_t service, uint32_t mes
         }
         IOAllowPowerChange(mon->rootPort, (intptr_t)messageArgument);
         break;
+    case kIOMessageSystemWillNotSleep:
     case kIOMessageSystemHasPoweredOn:
         if (mon->callback) {
             mon->callback(CSMC_POWER_DID_WAKE, mon->context);
@@ -365,6 +375,7 @@ void *csmc_power_monitor_start(csmc_power_callback_t callback, void *context) {
     mon->callback = callback;
     mon->context = context;
     mon->psNotifyToken = -1;
+    mon->displayNotifyToken = -1;
     mon->queue = dispatch_queue_create("com.cook0001.thermalctld.power", DISPATCH_QUEUE_SERIAL);
 
     mon->rootPort = IORegisterForSystemPower(mon, &mon->notifyPort, csmc_power_callback, &mon->rootNotifier);
@@ -385,6 +396,19 @@ void *csmc_power_monitor_start(csmc_power_callback_t callback, void *context) {
             mon,
             &mon->displayNotifier
         );
+    }
+
+    // Observe HID display-on transitions so Apple Silicon (which has no IODisplayWrangler)
+    // exits dark_wake promptly when the display powers on.
+    int disp_token = -1;
+    uint32_t disp_status = notify_register_dispatch("com.apple.iokit.hid.displayStatus", &disp_token, mon->queue, ^(int t) {
+        uint64_t state = 0;
+        if (notify_get_state(t, &state) == NOTIFY_STATUS_OK && state != 0 && mon->callback) {
+            mon->callback(CSMC_POWER_DISPLAY_WAKE, mon->context);
+        }
+    });
+    if (disp_status == NOTIFY_STATUS_OK) {
+        mon->displayNotifyToken = disp_token;
     }
 
     int token = -1;
@@ -409,6 +433,10 @@ void csmc_power_monitor_stop(void *handle) {
     if (mon->psNotifyToken >= 0) {
         notify_cancel(mon->psNotifyToken);
         mon->psNotifyToken = -1;
+    }
+    if (mon->displayNotifyToken >= 0) {
+        notify_cancel(mon->displayNotifyToken);
+        mon->displayNotifyToken = -1;
     }
     if (mon->displayNotifier) {
         IOObjectRelease(mon->displayNotifier);

@@ -384,15 +384,27 @@ chown root:wheel /usr/local/libexec/thermalctld /usr/local/bin/thermalctl /Libra
 chmod 0755 /usr/local/libexec/thermalctld /usr/local/bin/thermalctl
 chmod 0644 /Library/LaunchDaemons/com.cook0001.thermalctld.plist
 /bin/launchctl bootout system /Library/LaunchDaemons/com.cook0001.thermalctld.plist 2>/dev/null || true
-/bin/launchctl bootstrap system /Library/LaunchDaemons/com.cook0001.thermalctld.plist
-/bin/launchctl kickstart -k system/com.cook0001.thermalctld || true
+i=0
+while /bin/launchctl print system/com.cook0001.thermalctld >/dev/null 2>&1 && [ "$i" -lt 30 ]; do
+  sleep 0.2
+  i=$((i + 1))
+done
+/bin/launchctl enable system/com.cook0001.thermalctld 2>/dev/null || true
+if ! /bin/launchctl bootstrap system /Library/LaunchDaemons/com.cook0001.thermalctld.plist 2>/dev/null; then
+  /bin/launchctl kickstart -k system/com.cook0001.thermalctld
+fi
 exit 0
 EOF
   chmod 0755 "$PKG_SCRIPTS/postinstall"
 
+  COMP_PLIST="$WORK_DIR/components.plist"
+  pkgbuild --analyze --root "$PKG_ROOT" "$COMP_PLIST"
+  plutil -replace 0.BundleIsRelocatable -bool false "$COMP_PLIST"
+
   COMP_PKG="$STAGE_DIR/ThermalCtl-component.pkg"
   pkgbuild \
     --root "$PKG_ROOT" \
+    --component-plist "$COMP_PLIST" \
     --scripts "$PKG_SCRIPTS" \
     --identifier "com.cook0001.thermalctl.pkg" \
     --version "$VERSION" \

@@ -56,8 +56,16 @@ fi
 install -m 0644 -o root -g wheel "$PLIST_SRC" "$PLIST_DST"
 
 launchctl bootout system "$PLIST_DST" 2>/dev/null || true
-launchctl bootstrap system "$PLIST_DST"
-launchctl kickstart -k system/com.cook0001.thermalctld
+for _ in $(seq 1 30); do
+    if ! launchctl print system/com.cook0001.thermalctld >/dev/null 2>&1; then
+        break
+    fi
+    sleep 0.2
+done
+launchctl enable system/com.cook0001.thermalctld 2>/dev/null || true
+if ! launchctl bootstrap system "$PLIST_DST" 2>/dev/null; then
+    launchctl kickstart -k system/com.cook0001.thermalctld
+fi
 
 sleep 1
 if /usr/local/bin/thermalctl status >/dev/null 2>&1; then

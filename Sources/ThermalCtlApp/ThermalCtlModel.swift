@@ -44,18 +44,51 @@ enum AppTab: String, CaseIterable, Identifiable {
 }
 
 @MainActor
-final class MenuBarState: ObservableObject {
-    @Published var title: String = "-- RPM · --°C"
-    @Published var summary: SummaryData?
-    @Published var availableUpdateVersion: String?
+final class MenuBarLabelState: ObservableObject {
+    private static let rpmDisplayStep = 25
 
-    func update(from summary: SummaryData) {
-        let rpmStr = summary.fans.first?.currentRpm.map(String.init) ?? "--"
-        let tempStr = String(format: "%.0f°C", summary.controlTemp)
+    @Published var title: String = "-- RPM · --°C"
+    private var displayedRpm: Int?
+
+    func update(rpm: Int?, controlTemp: Double) {
+        let rpmStr: String
+        if let rawRpm = rpm {
+            if let current = displayedRpm {
+                let zeroChanged = (rawRpm == 0) != (current == 0)
+                if zeroChanged || abs(rawRpm - current) >= Self.rpmDisplayStep {
+                    displayedRpm = Self.quantizeRpm(rawRpm)
+                }
+            } else {
+                displayedRpm = Self.quantizeRpm(rawRpm)
+            }
+            rpmStr = displayedRpm.map(String.init) ?? "--"
+        } else {
+            displayedRpm = nil
+            rpmStr = "--"
+        }
+
+        let tempStr = String(format: "%.0f°C", controlTemp)
         let nextTitle = "\(rpmStr) RPM · \(tempStr)"
         if title != nextTitle {
             title = nextTitle
         }
+    }
+
+    private static func quantizeRpm(_ rpm: Int) -> Int {
+        guard rpm > 0 else { return 0 }
+        let step = Self.rpmDisplayStep
+        return ((rpm + (step / 2)) / step) * step
+    }
+}
+
+@MainActor
+final class MenuBarState: ObservableObject {
+    let labelState = MenuBarLabelState()
+    @Published var summary: SummaryData?
+    @Published var availableUpdateVersion: String?
+
+    func update(from summary: SummaryData) {
+        labelState.update(rpm: summary.fans.first?.currentRpm, controlTemp: summary.controlTemp)
         if self.summary != summary {
             self.summary = summary
         }
@@ -103,13 +136,7 @@ final class ThermalCtlModel: ObservableObject {
     @Published var status: StatusData
     @Published var localHistory: [HistorySample] = []
     @Published var errorMessage: String?
-    @Published var selectedTab: AppTab = .dashboard {
-        didSet {
-            if selectedTab != oldValue && isMainWindowVisible {
-                refresh()
-            }
-        }
-    }
+    private(set) var selectedTab: AppTab = .dashboard
 
     @Published var availableUpdate: UpdateRelease?
     @Published var updateBannerDismissed: Bool = false
@@ -142,19 +169,24 @@ final class ThermalCtlModel: ObservableObject {
     private var isSystemSleeping = false
     private var isDisplayAsleep = false
     private var isScreenLocked = false
+    private var lastKnownPowerSource: String = "ac"
+    private var lastKnownLowPowerMode: Bool = false
     private var observers: [NSObjectProtocol] = []
     private var distributedObservers: [NSObjectProtocol] = []
 
     init() {
         self.autoCheckUpdatesEnabled = updatePrefs.autoCheckEnabled
         self.lastUpdateCheck = updatePrefs.lastCheckedAt
+        let holder = self.fallbackHolder
         let initial = client.getStatus(
             includeSensors: false,
             includeHistory: false,
             includeConflicts: true,
-            fallbackHardware: nil
+            fallbackHardwareProvider: { holder.get() }
         )
         self.status = initial
+        self.lastKnownPowerSource = initial.powerSource
+        self.lastKnownLowPowerMode = initial.lowPowerMode
         menuBarState.update(from: initial)
         appendLocalHistory(from: initial)
         registerLifecycleObservers()
@@ -181,6 +213,14 @@ final class ThermalCtlModel: ObservableObject {
         status.fans.first
     }
 
+    func setSelectedTab(_ tab: AppTab) {
+        guard selectedTab != tab else { return }
+        selectedTab = tab
+        if isMainWindowVisible {
+            refresh()
+        }
+    }
+
     func setMainWindowVisible(_ visible: Bool) {
         guard isMainWindowVisible != visible else { return }
         isMainWindowVisible = visible
@@ -195,7 +235,9 @@ final class ThermalCtlModel: ObservableObject {
     }
 
     private var isOnBatteryOrLowPower: Bool {
-        status.powerSource == "battery" || status.lowPowerMode || ProcessInfo.processInfo.isLowPowerModeEnabled
+        lastKnownPowerSource == "battery"
+            || lastKnownLowPowerMode
+            || ProcessInfo.processInfo.isLowPowerModeEnabled
     }
 
     private func currentPollingInterval() -> TimeInterval? {
@@ -279,21 +321,21 @@ final class ThermalCtlModel: ObservableObject {
         let windowVisible = isMainWindowVisible
         let tab = selectedTab
         let prevPower = isOnBatteryOrLowPower
-        let daemonConnectedHint = status.daemonConnected
         let holder = self.fallbackHolder
         workerQueue.async { [weak self] in
             guard let self else { return }
-            let fb: HardwareBackend? = daemonConnectedHint ? nil : holder.get()
             if windowVisible {
                 let next = client.getStatus(
                     includeSensors: tab == .sensors,
                     includeHistory: tab == .telemetry,
                     includeConflicts: tab == .dashboard,
-                    fallbackHardware: fb
+                    fallbackHardwareProvider: { holder.get() }
                 )
                 DispatchQueue.main.async {
                     self.pollInFlight = false
                     self.status = next
+                    self.lastKnownPowerSource = next.powerSource
+                    self.lastKnownLowPowerMode = next.lowPowerMode
                     self.menuBarState.update(from: next)
                     self.appendLocalHistory(from: next)
                     if self.isOnBatteryOrLowPower != prevPower {
@@ -302,12 +344,19 @@ final class ThermalCtlModel: ObservableObject {
                     self.maybeRunAutoUpdateCheck()
                 }
             } else {
-                let summary = client.getSummary(fallbackHardware: fb)
+                let summary = client.getSummary(fallbackHardwareProvider: { holder.get() })
                 DispatchQueue.main.async {
                     self.pollInFlight = false
+                    self.lastKnownPowerSource = summary.powerSource
+                    self.lastKnownLowPowerMode = summary.lowPowerMode
+                    if self.status.daemonConnected != summary.daemonConnected {
+                        self.status.daemonConnected = summary.daemonConnected
+                    }
+                    if self.status.authorized != summary.authorized {
+                        self.status.authorized = summary.authorized
+                    }
                     self.menuBarState.update(from: summary)
-                    let nextPower = (summary.powerSource == "battery" || summary.lowPowerMode || ProcessInfo.processInfo.isLowPowerModeEnabled)
-                    if nextPower != prevPower {
+                    if self.isOnBatteryOrLowPower != prevPower {
                         self.reschedulePolling()
                     }
                     self.maybeRunAutoUpdateCheck()
@@ -337,21 +386,21 @@ final class ThermalCtlModel: ObservableObject {
         let client = self.client
         let tab = selectedTab
         let holder = self.fallbackHolder
-        let daemonConnectedHint = status.daemonConnected
         workerQueue.async { [weak self] in
             let ok = work(client)
             let err = ok ? nil : (client.lastError ?? "Control request failed")
-            let fb: HardwareBackend? = daemonConnectedHint ? nil : holder.get()
             let next = client.getStatus(
                 includeSensors: tab == .sensors,
                 includeHistory: tab == .telemetry,
                 includeConflicts: true,
-                fallbackHardware: fb
+                fallbackHardwareProvider: { holder.get() }
             )
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.errorMessage = err
                 self.status = next
+                self.lastKnownPowerSource = next.powerSource
+                self.lastKnownLowPowerMode = next.lowPowerMode
                 self.menuBarState.update(from: next)
                 self.appendLocalHistory(from: next)
                 self.reschedulePolling()

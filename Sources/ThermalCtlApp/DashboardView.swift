@@ -222,9 +222,37 @@ struct DashboardView: View {
             }
             .padding(20)
         }
-        .onChange(of: model.status.manualOverrides) { overrides in
-            if let first = overrides.values.first {
-                manualSliderPct = first
+        .onAppear {
+            syncManualSlider(fallbackToCurrentPercent: true)
+        }
+        .onChange(of: model.status.manualOverrides) { _ in
+            syncManualSlider(fallbackToCurrentPercent: false)
+        }
+        .onChange(of: selectedManualFan) { _ in
+            syncManualSlider(fallbackToCurrentPercent: true)
+        }
+    }
+
+    private func syncManualSlider(fallbackToCurrentPercent: Bool) {
+        let overrides = model.status.manualOverrides
+        if selectedManualFan != "all", let fanOverride = overrides[selectedManualFan] {
+            manualSliderPct = fanOverride
+            return
+        }
+        if let primaryId = model.primaryFan?.id, let primaryOverride = overrides[primaryId] {
+            manualSliderPct = primaryOverride
+            return
+        }
+        if let anyOverride = overrides.values.first {
+            manualSliderPct = anyOverride
+            return
+        }
+        if fallbackToCurrentPercent {
+            let targetFan = (selectedManualFan == "all")
+                ? model.primaryFan
+                : model.status.fans.first(where: { $0.id == selectedManualFan })
+            if let pct = targetFan?.percent {
+                manualSliderPct = pct.rounded()
             }
         }
     }
@@ -443,7 +471,9 @@ struct DashboardView: View {
                 }
             }
         )
-        let fan = model.primaryFan
+        let fan = (selectedManualFan == "all")
+            ? model.primaryFan
+            : (model.status.fans.first(where: { $0.id == selectedManualFan }) ?? model.primaryFan)
         let equivRpm = percentToRpm(manualSliderPct, minRpm: fan?.minRpm ?? 790, maxRpm: fan?.maxRpm ?? 1900)
 
         return SectionCard(title: "Manual Speed Override", subtitle: "Lock fans to a fixed effort percentage") {

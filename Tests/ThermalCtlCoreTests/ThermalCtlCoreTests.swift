@@ -43,6 +43,7 @@ private final class MockHardwareBackend: HardwareBackend {
     var cpuTemp: Double = 60.0
     var gpu1Temp: Double = 52.0
     var writeCount: Int = 0
+    var failWrites: Bool = false
     var restoreCount: Int = 0
     var invalidateCount: Int = 0
     var reconnectCount: Int = 0
@@ -106,6 +107,9 @@ private final class MockHardwareBackend: HardwareBackend {
 
     @discardableResult
     func setFanPercent(fanId: String, percent: Double) -> Bool {
+        if failWrites {
+            return false
+        }
         writeCount += 1
         manualMode = true
         targetRpm = percentToRpm(percent, minRpm: 790, maxRpm: 1900)
@@ -528,5 +532,212 @@ final class ThermalCtlCoreTests: XCTestCase {
         prefs.lastCheckedAt = Date(timeIntervalSince1970: 1000)
         XCTAssertFalse(prefs.shouldRunAutoCheck(now: Date(timeIntervalSince1970: 1000 + 3600)))
         XCTAssertTrue(prefs.shouldRunAutoCheck(now: Date(timeIntervalSince1970: 1000 + 90000)))
+    }
+
+    func testDarkWakeModeReportingAndUserPromotion() throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let sockPath = tmpDir.appendingPathComponent("daemon.sock").path
+        let cfgPath = tmpDir.appendingPathComponent("config.json").path
+        let hw = MockHardwareBackend()
+        hw.cpuTemp = 50.0
+        hw.gpu1Temp = 45.0
+
+        let daemon = DaemonController(
+            socketPath: sockPath,
+            configPath: cfgPath,
+            hardware: hw,
+            initialPowerSource: "ac",
+            initialLowPowerMode: false
+        )
+
+        daemon.handleSystemDidWake(isDarkWake: true, onBattery: false, lowPowerMode: false)
+        daemon.controlStep(now: 10.0)
+        let darkStatusRaw = daemon.handleRequest(Data("{\"action\":\"status\"}".utf8), authorized: true)
+        let darkStatus = try JSONDecoder().decode(IPCResponse.self, from: darkStatusRaw)
+        XCTAssertEqual(darkStatus.data?.sleepState, "dark_wake")
+        XCTAssertEqual(darkStatus.data?.mode, "firmware")
+        XCTAssertFalse(hw.manualMode)
+
+        // Explicit user control command promotes dark_wake -> awake and applies manual override.
+        let manualRaw = daemon.handleRequest(
+            Data("{\"action\":\"set_manual\",\"fan_id\":\"all\",\"percent\":65}".utf8),
+            authorized: true
+        )
+        let manualResp = try JSONDecoder().decode(IPCResponse.self, from: manualRaw)
+        XCTAssertEqual(manualResp.status, "ok")
+        XCTAssertEqual(manualResp.mode, "manual")
+        XCTAssertTrue(hw.manualMode)
+        XCTAssertEqual(hw.targetRpm, percentToRpm(65.0, minRpm: 790, maxRpm: 1900))
+
+        let awakeStatusRaw = daemon.handleRequest(Data("{\"action\":\"status\"}".utf8), authorized: true)
+        let awakeStatus = try JSONDecoder().decode(IPCResponse.self, from: awakeStatusRaw)
+        XCTAssertEqual(awakeStatus.data?.sleepState, "awake")
+        XCTAssertEqual(awakeStatus.data?.history.last?.targetPct, 65.0)
+    }
+
+    func testHistoryDeduplicatesSameSecondAndHandlesWriteFailure() throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let sockPath = tmpDir.appendingPathComponent("daemon.sock").path
+        let cfgPath = tmpDir.appendingPathComponent("config.json").path
+        let hw = MockHardwareBackend()
+        let daemon = DaemonController(socketPath: sockPath, configPath: cfgPath, hardware: hw)
+
+        daemon.controlStep(now: 50.0)
+        daemon.controlStep(now: 50.1)
+        let histRaw = daemon.handleRequest(Data("{\"action\":\"get_history\"}".utf8), authorized: true)
+        let hist = try JSONDecoder().decode(IPCResponse.self, from: histRaw).history ?? []
+        let timestamps = hist.map(\.t)
+        XCTAssertEqual(timestamps.count, Set(timestamps).count)
+
+        hw.failWrites = true
+        hw.currentRpm = 0
+        daemon.controlStep(now: 51.0)
+        daemon.controlStep(now: 52.0)
+        daemon.controlStep(now: 53.0)
+        let sumRaw = daemon.handleRequest(Data("{\"action\":\"summary\"}".utf8), authorized: true)
+        let sum = try JSONDecoder().decode(IPCResponse.self, from: sumRaw).summary
+        XCTAssertEqual(sum?.daemonConnected, true)
+    }
+
+    func testSlowClientDoesNotBlockOtherIPCClients() throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let sockPath = tmpDir.appendingPathComponent("daemon.sock").path
+        let cfgPath = tmpDir.appendingPathComponent("config.json").path
+        let hw = MockHardwareBackend()
+        let daemon = DaemonController(socketPath: sockPath, configPath: cfgPath, hardware: hw)
+
+        let thread = Thread {
+            try? daemon.run(enableSystemPowerMonitor: false)
+        }
+        thread.start()
+        for _ in 0..<40 {
+            if FileManager.default.fileExists(atPath: sockPath) { break }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        defer {
+            daemon.requestStop()
+            Thread.sleep(forTimeInterval: 0.25)
+        }
+
+        // Open a slow-loris socket that sends 1 partial byte without newline and stalls.
+        let slowFD = socket(AF_UNIX, SOCK_STREAM, 0)
+        XCTAssertGreaterThanOrEqual(slowFD, 0)
+        defer { if slowFD >= 0 { close(slowFD) } }
+
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let pathBytes = Array(sockPath.utf8)
+        withUnsafeMutableBytes(of: &addr.sun_path) { rawBuf in
+            rawBuf.copyBytes(from: pathBytes)
+            rawBuf[pathBytes.count] = 0
+        }
+        let connRes = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                connect(slowFD, saPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        XCTAssertEqual(connRes, 0)
+        var partialByte: UInt8 = 0x7B // '{'
+        _ = Darwin.write(slowFD, &partialByte, 1)
+
+        // Another client must still receive a prompt response without waiting on the slow client.
+        let start = ProcessInfo.processInfo.systemUptime
+        let client = UnixIPCClient(socketPath: sockPath)
+        let summary = client.getSummary()
+        let elapsed = ProcessInfo.processInfo.systemUptime - start
+        XCTAssertTrue(summary.daemonConnected)
+        XCTAssertLessThan(elapsed, 0.75)
+    }
+
+    func testLegacyDaemonSummaryFallsBackToStatusWithoutConstructingHardware() throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let sockPath = tmpDir.appendingPathComponent("legacy.sock").path
+        let cfgPath = tmpDir.appendingPathComponent("config.json").path
+        let hw = MockHardwareBackend()
+        let helperDaemon = DaemonController(socketPath: sockPath + ".unused", configPath: cfgPath, hardware: hw)
+        helperDaemon.controlStep(now: 1.0)
+        let statusResponseBytes = helperDaemon.handleRequest(
+            Data("{\"action\":\"status\",\"include_sensors\":false,\"include_history\":false,\"include_conflicts\":false}".utf8),
+            authorized: true
+        )
+
+        let serverFD = socket(AF_UNIX, SOCK_STREAM, 0)
+        XCTAssertGreaterThanOrEqual(serverFD, 0)
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let pathBytes = Array(sockPath.utf8)
+        withUnsafeMutableBytes(of: &addr.sun_path) { rawBuf in
+            rawBuf.copyBytes(from: pathBytes)
+            rawBuf[pathBytes.count] = 0
+        }
+        let bindRes = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                Darwin.bind(serverFD, saPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        XCTAssertEqual(bindRes, 0)
+        XCTAssertEqual(Darwin.listen(serverFD, 8), 0)
+        defer {
+            close(serverFD)
+            unlink(sockPath)
+        }
+
+        let serverDone = expectation(description: "legacy server handled summary + status")
+        DispatchQueue.global().async {
+            for _ in 0..<2 {
+                let cfd = accept(serverFD, nil, nil)
+                if cfd < 0 { break }
+                var buf = [UInt8](repeating: 0, count: 4096)
+                let n = Darwin.read(cfd, &buf, buf.count)
+                let reqStr = n > 0 ? String(bytes: buf[0..<n], encoding: .utf8) ?? "" : ""
+                var reply: Data
+                if reqStr.contains("\"summary\"") {
+                    reply = Data("{\"status\":\"error\",\"message\":\"Unknown action: summary\"}\n".utf8)
+                } else {
+                    reply = statusResponseBytes + Data([0x0A])
+                }
+                reply.withUnsafeBytes { ptr in
+                    if let base = ptr.baseAddress {
+                        _ = Darwin.write(cfd, base, reply.count)
+                    }
+                }
+                close(cfd)
+            }
+            serverDone.fulfill()
+        }
+
+        var providerCalls = 0
+        let client = UnixIPCClient(socketPath: sockPath)
+        let summary = client.getSummary(fallbackHardwareProvider: {
+            providerCalls += 1
+            return hw
+        })
+        wait(for: [serverDone], timeout: 2.0)
+
+        XCTAssertTrue(summary.daemonConnected)
+        XCTAssertTrue(summary.authorized)
+        XCTAssertEqual(summary.mode, "curve")
+        XCTAssertEqual(providerCalls, 0)
+
+        // When socket is missing, lazy provider is invoked once per call instead of constructing AppleSMCBackend.
+        let missingClient = UnixIPCClient(socketPath: tmpDir.appendingPathComponent("missing.sock").path)
+        let fallbackSummary = missingClient.getSummary(fallbackHardwareProvider: {
+            providerCalls += 1
+            return hw
+        })
+        XCTAssertFalse(fallbackSummary.daemonConnected)
+        XCTAssertEqual(providerCalls, 1)
     }
 }

@@ -89,7 +89,7 @@ struct CurveEditorView: View {
                 if !activePoints.isEmpty {
                     SectionCard(title: "Active Profile Points", subtitle: "Mapped to primary fan range (\(minRpm)–\(maxRpm) RPM)") {
                         VStack(spacing: 8) {
-                            ForEach(activePoints) { pt in
+                            ForEach(Array(activePoints.enumerated()), id: \.offset) { idx, pt in
                                 HStack {
                                     Text(String(format: "%.1f °C", pt.temp))
                                         .font(.body.monospacedDigit())
@@ -104,7 +104,7 @@ struct CurveEditorView: View {
                                     .font(.callout.monospacedDigit())
                                     .foregroundStyle(.secondary)
                                 }
-                                if pt.id != activePoints.last?.id {
+                                if idx < activePoints.count - 1 {
                                     Divider()
                                 }
                             }
@@ -163,13 +163,7 @@ struct CurveEditorView: View {
 
                         HStack(spacing: 10) {
                             Button("Add Point") {
-                                let last = editablePoints.last ?? CurvePoint(temp: 50, percent: 30)
-                                editablePoints.append(
-                                    CurvePoint(
-                                        temp: min(95.0, last.temp + 8.0),
-                                        percent: min(100.0, last.percent + 15.0)
-                                    )
-                                )
+                                editablePoints.append(nextSuggestedPoint(from: editablePoints))
                             }
                             Button("Save Custom Curve") {
                                 model.setCustomCurve(editablePoints)
@@ -200,7 +194,7 @@ struct CurveEditorView: View {
         let livePct = model.primaryFan?.percent
 
         return Chart {
-            ForEach(plotPoints, id: \.temp) { pt in
+            ForEach(Array(plotPoints.enumerated()), id: \.offset) { _, pt in
                 AreaMark(
                     x: .value("Temp", pt.temp),
                     y: .value("Effort", pt.percent)
@@ -215,7 +209,7 @@ struct CurveEditorView: View {
                 .lineStyle(StrokeStyle(lineWidth: 2))
             }
 
-            ForEach(activePoints) { pt in
+            ForEach(Array(activePoints.enumerated()), id: \.offset) { _, pt in
                 PointMark(
                     x: .value("Temp", pt.temp),
                     y: .value("Effort", pt.percent)
@@ -246,5 +240,35 @@ struct CurveEditorView: View {
             loadedSignature = sig
             editablePoints = pts
         }
+    }
+
+    private func nextSuggestedPoint(from points: [CurvePoint]) -> CurvePoint {
+        let sorted = points.sorted { $0.temp < $1.temp }
+        guard let last = sorted.last else {
+            return CurvePoint(temp: 50, percent: 30)
+        }
+        if last.temp <= 92.0 {
+            return CurvePoint(temp: (last.temp + 8.0).rounded(), percent: min(100.0, last.percent + 15.0))
+        }
+        if last.temp < 100.0 {
+            return CurvePoint(temp: min(100.0, (last.temp + 2.0).rounded()), percent: min(100.0, last.percent + 10.0))
+        }
+        var bestIdx = 0
+        var bestGap = -1.0
+        for i in 0..<max(0, sorted.count - 1) {
+            let gap = sorted[i + 1].temp - sorted[i].temp
+            if gap > bestGap {
+                bestGap = gap
+                bestIdx = i
+            }
+        }
+        if sorted.count >= 2 && bestGap >= 2.0 {
+            let p1 = sorted[bestIdx]
+            let p2 = sorted[bestIdx + 1]
+            let midTemp = ((p1.temp + p2.temp) / 2.0).rounded()
+            let midPct = (((p1.percent + p2.percent) / 2.0) / 5.0).rounded() * 5.0
+            return CurvePoint(temp: midTemp, percent: clamp(midPct, min: 0.0, max: 100.0))
+        }
+        return CurvePoint(temp: 95.0, percent: min(100.0, last.percent))
     }
 }

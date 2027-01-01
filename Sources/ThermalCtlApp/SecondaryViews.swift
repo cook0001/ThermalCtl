@@ -42,21 +42,34 @@ struct TelemetryView: View {
         return Int((Double(rpms.reduce(0, +)) / Double(rpms.count)).rounded())
     }
 
+    private var historySpanLabel: String {
+        guard let first = history.first, let last = history.last, last.t > first.t else {
+            return "Recent"
+        }
+        let span = last.t - first.t
+        if span >= 120 {
+            let mins = span / 60
+            let secs = span % 60
+            return secs > 0 ? "Last \(mins)m \(secs)s" : "Last \(mins)m"
+        }
+        return "Last \(span)s"
+    }
+
     var body: some View {
         ScrollView {
             VStack(spacing: 16) {
                 StatusBanner(model: model)
 
                 SectionCard(
-                    title: "Rolling 60-Second Telemetry",
-                    subtitle: "Live CPU, GPU, and primary fan speed history"
+                    title: "Rolling Telemetry (\(historySpanLabel))",
+                    subtitle: "Live CPU, GPU, and primary fan speed history (\(history.count) samples)"
                 ) {
                     legendRow
                     telemetryChart
                         .frame(height: 250)
                 }
 
-                SectionCard(title: "60-Second Summary") {
+                SectionCard(title: "Window Summary (\(historySpanLabel))") {
                     VStack(spacing: 10) {
                         HStack {
                             Text("Peak Temperature")
@@ -156,10 +169,21 @@ struct TuningView: View {
     @State private var stallRpm: Int = 250
     @State private var batteryAutoProfile: Bool = false
     @State private var batteryProfile: String = "quiet"
-    @State private var initialized = false
+    @State private var loadedSignature: String = ""
 
     private var canMutate: Bool {
         model.status.daemonConnected && model.status.authorized
+    }
+
+    private var remoteSettingsSignature: String {
+        let t = model.status.curve.tuning
+        let a = model.status.alerts
+        let p = model.status.power
+        return "\(t.hysteresisDeadband)|\(t.stepDownRate)|\(t.smoothingWindowSec)|\(a.enabled)|\(a.critTempThreshold)|\(a.fanStallRpm)|\(p.batteryAutoProfileEnabled)|\(p.batteryProfile)"
+    }
+
+    private var localSettingsSignature: String {
+        "\(deadband)|\(stepDownRate)|\(smoothingWindow)|\(alertsEnabled)|\(critTemp)|\(stallRpm)|\(batteryAutoProfile)|\(batteryProfile)"
     }
 
     var body: some View {
@@ -264,6 +288,7 @@ struct TuningView: View {
                         HStack {
                             Spacer()
                             Button("Apply Settings") {
+                                loadedSignature = localSettingsSignature
                                 model.setTuning(
                                     TuningConfig(
                                         hysteresisDeadband: deadband,
@@ -349,12 +374,19 @@ struct TuningView: View {
             }
             .padding(20)
         }
-        .onAppear(perform: loadFromStatus)
+        .onAppear {
+            syncFromStatus(force: loadedSignature.isEmpty)
+        }
+        .onChange(of: remoteSettingsSignature) { _ in
+            syncFromStatus(force: false)
+        }
     }
 
-    private func loadFromStatus() {
-        guard !initialized else { return }
-        initialized = true
+    private func syncFromStatus(force: Bool) {
+        let sig = remoteSettingsSignature
+        let hasLocalEdits = !loadedSignature.isEmpty && (localSettingsSignature != loadedSignature)
+        guard force || (!hasLocalEdits && sig != loadedSignature) else { return }
+        loadedSignature = sig
         let t = model.status.curve.tuning
         deadband = t.hysteresisDeadband
         stepDownRate = t.stepDownRate

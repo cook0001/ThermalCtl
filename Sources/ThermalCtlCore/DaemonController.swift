@@ -45,6 +45,8 @@ public final class DaemonController {
     private static let readOnlyActions: Set<String> = ["status", "summary", "get_history"]
     private static let maxRequestBytes = 65536
     private static let stallConfirmSamples = 3
+    private static let ipcTimeoutSec: Double = 1.0
+    private static let maxConcurrentClients = 8
 
     public let hardware: HardwareBackend
     public let configStore: ConfigStore
@@ -66,6 +68,7 @@ public final class DaemonController {
     private var consecutiveStallSamples: [String: Int] = [:]
     private var lastCritLogTime: Double = 0
     private var lastStallLogTime: Double = 0
+    private var lastWriteErrorLogTime: Double = 0
 
     private var cachedTemps: TemperatureReport?
     private var previousControlTemp: Double?
@@ -76,13 +79,24 @@ public final class DaemonController {
     private var needsImmediateControlStep = false
 
     private let lock = NSLock()
+    private let loopLock = NSLock()
+    private let ipcQueue = DispatchQueue(
+        label: "com.cook0001.thermalctld.ipc",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
+    private let ipcSlots = DispatchSemaphore(value: DaemonController.maxConcurrentClients)
+    private let clientGroup = DispatchGroup()
     private let encoder = JSONEncoder()
+    private let darkWakeProbe: () -> Bool
+    private var systemPowerMonitorEnabled = false
     private var serverFD: Int32 = -1
     private var wakeReadFD: Int32 = -1
     private var wakeWriteFD: Int32 = -1
     private var powerMonitorHandle: UnsafeMutableRawPointer?
     private var lowPowerObserver: NSObjectProtocol?
     private var running = false
+    private var hasStarted = false
     private let daemonUID = geteuid()
 
     public init(
@@ -90,8 +104,10 @@ public final class DaemonController {
         configPath: String? = nil,
         hardware: HardwareBackend? = nil,
         initialPowerSource: String? = nil,
-        initialLowPowerMode: Bool? = nil
+        initialLowPowerMode: Bool? = nil,
+        darkWakeProbe: (() -> Bool)? = nil
     ) {
+        self.darkWakeProbe = darkWakeProbe ?? { csmc_is_dark_wake() == 1 }
         let hw = hardware ?? AppleSMCBackend()
         self.hardware = hw
         let primary = hw.fanDescriptors.first
@@ -129,6 +145,37 @@ public final class DaemonController {
         }
     }
 
+    private static func writeLog(_ message: String, stream: UnsafeMutablePointer<FILE>) {
+        var now = time(nil)
+        var tmBuf = tm()
+        localtime_r(&now, &tmBuf)
+        var tsBuf = [CChar](repeating: 0, count: 32)
+        let len = strftime(&tsBuf, tsBuf.count, "%Y-%m-%d %H:%M:%S", &tmBuf)
+        let ts = len > 0 ? String(cString: tsBuf) : ""
+        fputs("[\(ts)] [thermalctld] \(message)\n", stream)
+        fflush(stream)
+    }
+
+    private func logInfo(_ message: String) {
+        Self.writeLog(message, stream: stdout)
+    }
+
+    private func logError(_ message: String) {
+        Self.writeLog(message, stream: stderr)
+    }
+
+    private func saveConfigLocked(_ cfg: ThermalConfig) {
+        if !configStore.save(cfg) {
+            logError("Warning: failed to persist config to \(configStore.configPath)")
+        }
+    }
+
+    private var isRunning: Bool {
+        loopLock.lock()
+        defer { loopLock.unlock() }
+        return running
+    }
+
     private var autoProfileActiveLocked: Bool {
         powerConfig.batteryAutoProfileEnabled
             && powerSource == "battery"
@@ -138,26 +185,33 @@ public final class DaemonController {
 
     private func currentModeLocked() -> String {
         if curveEngine.emergencyActive { return "emergency" }
+        if sleepState == "dark_wake" { return "firmware" }
         if !manualOverride.isEmpty { return "manual" }
         if curveEngine.activeProfile == "firmware" { return "firmware" }
         return "curve"
     }
 
     private func wakeLoop() {
+        loopLock.lock()
         let fd = wakeWriteFD
         if fd >= 0 {
             var byte: UInt8 = 1
             _ = Darwin.write(fd, &byte, 1)
         }
+        loopLock.unlock()
     }
 
     public func handleSystemWillSleep() {
         lock.lock()
+        let prevState = sleepState
         sleepState = "sleeping"
         consecutiveStallSamples.removeAll()
         hardware.restoreFailsafe()
         hardware.invalidateWriteCache()
         lock.unlock()
+        if prevState != "sleeping" {
+            logInfo("System entering sleep; restored hardware firmware fan control")
+        }
         wakeLoop()
     }
 
@@ -180,24 +234,33 @@ public final class DaemonController {
         if isDarkWake {
             hardware.restoreFailsafe()
         }
+        let nextProfile = curveEngine.activeProfile
+        let nextPower = powerSource
         needsImmediateControlStep = true
         lock.unlock()
+        logInfo("System wake (state=\(isDarkWake ? "dark_wake" : "awake"), power=\(nextPower), profile=\(nextProfile))")
         wakeLoop()
     }
 
     public func handleDisplayDidWake() {
+        var transitioned = false
         lock.lock()
         if sleepState == "dark_wake" {
             sleepState = "awake"
             hardware.invalidateWriteCache()
             curveEngine.resetForWake()
             needsImmediateControlStep = true
+            transitioned = true
         }
         lock.unlock()
-        wakeLoop()
+        if transitioned {
+            logInfo("Display woke from dark wake; resuming active fan control")
+            wakeLoop()
+        }
     }
 
     public func handlePowerSourceChanged(onBattery: Bool, lowPowerMode: Bool) {
+        var logMsg: String?
         lock.lock()
         let nextSource = onBattery ? "battery" : "ac"
         self.lowPowerMode = lowPowerMode
@@ -209,8 +272,12 @@ public final class DaemonController {
                 _ = curveEngine.setProfile(targetProfile)
                 needsImmediateControlStep = true
             }
+            logMsg = "Power source changed to \(nextSource) (profile=\(curveEngine.activeProfile), low_power=\(lowPowerMode))"
         }
         lock.unlock()
+        if let logMsg {
+            logInfo(logMsg)
+        }
         wakeLoop()
     }
 
@@ -258,6 +325,13 @@ public final class DaemonController {
             return
         }
 
+        if sleepState == "dark_wake" && systemPowerMonitorEnabled && !darkWakeProbe() {
+            sleepState = "awake"
+            hardware.invalidateWriteCache()
+            curveEngine.resetForWake()
+            logInfo("Dark wake ended; resuming active fan control")
+        }
+
         let temps = hardware.getTemperatures(source: sensorSource, includeAllSensors: false)
         previousControlTemp = cachedTemps?.controlTemp
         cachedTemps = temps
@@ -265,36 +339,58 @@ public final class DaemonController {
         let controlTemp = temps.controlTemp
         let curvePct: Double?
         lastFanTargetsRpm = [:]
+        var writeFailedFanId: String?
 
         if sleepState == "dark_wake" {
             if controlTemp >= alertsConfig.critTempThreshold {
                 curvePct = curveEngine.evaluate(currentTemp: controlTemp, now: now)
                 for fan in hardware.fanDescriptors where fan.canWrite {
-                    hardware.setFanPercent(fanId: fan.id, percent: 100.0)
-                    lastFanTargetsRpm[fan.id] = fan.maxRpm
+                    if hardware.setFanPercent(fanId: fan.id, percent: 100.0) {
+                        lastFanTargetsRpm[fan.id] = fan.maxRpm
+                    } else {
+                        writeFailedFanId = fan.id
+                    }
                 }
             } else {
                 curvePct = nil
                 for fan in hardware.fanDescriptors where fan.canWrite {
-                    hardware.setFanFirmwareAuto(fanId: fan.id)
+                    if !hardware.setFanFirmwareAuto(fanId: fan.id) {
+                        writeFailedFanId = fan.id
+                    }
                 }
             }
         } else {
             curvePct = curveEngine.evaluate(currentTemp: controlTemp, now: now)
             for fan in hardware.fanDescriptors where fan.canWrite {
                 if curveEngine.emergencyActive {
-                    hardware.setFanPercent(fanId: fan.id, percent: 100.0)
-                    lastFanTargetsRpm[fan.id] = fan.maxRpm
+                    if hardware.setFanPercent(fanId: fan.id, percent: 100.0) {
+                        lastFanTargetsRpm[fan.id] = fan.maxRpm
+                    } else {
+                        writeFailedFanId = fan.id
+                    }
                 } else if let manualPct = manualOverride[fan.id] {
-                    hardware.setFanPercent(fanId: fan.id, percent: manualPct)
-                    lastFanTargetsRpm[fan.id] = percentToRpm(manualPct, minRpm: fan.minRpm, maxRpm: fan.maxRpm)
+                    if hardware.setFanPercent(fanId: fan.id, percent: manualPct) {
+                        lastFanTargetsRpm[fan.id] = percentToRpm(manualPct, minRpm: fan.minRpm, maxRpm: fan.maxRpm)
+                    } else {
+                        writeFailedFanId = fan.id
+                    }
                 } else if let pct = curvePct {
-                    hardware.setFanPercent(fanId: fan.id, percent: pct)
-                    lastFanTargetsRpm[fan.id] = percentToRpm(pct, minRpm: fan.minRpm, maxRpm: fan.maxRpm)
+                    if hardware.setFanPercent(fanId: fan.id, percent: pct) {
+                        lastFanTargetsRpm[fan.id] = percentToRpm(pct, minRpm: fan.minRpm, maxRpm: fan.maxRpm)
+                    } else {
+                        writeFailedFanId = fan.id
+                    }
                 } else {
-                    hardware.setFanFirmwareAuto(fanId: fan.id)
+                    if !hardware.setFanFirmwareAuto(fanId: fan.id) {
+                        writeFailedFanId = fan.id
+                    }
                 }
             }
+        }
+
+        if let failedFan = writeFailedFanId, (now - lastWriteErrorLogTime) > 60.0 {
+            lastWriteErrorLogTime = now
+            logError("Warning: failed to write SMC fan control for \(failedFan)")
         }
 
         let fans = hardware.getFanStatuses()
@@ -302,6 +398,17 @@ public final class DaemonController {
         checkAlertsLocked(temps: temps, fans: fans, now: now)
 
         let primaryRpm = fans.first?.currentRpm ?? 0
+        let recordedTargetPct: Double?
+        if curveEngine.emergencyActive {
+            recordedTargetPct = 100.0
+        } else if sleepState == "dark_wake" {
+            recordedTargetPct = nil
+        } else if let firstFan = fans.first, let manualPct = manualOverride[firstFan.id] {
+            recordedTargetPct = manualPct
+        } else {
+            recordedTargetPct = curvePct
+        }
+
         let sample = HistorySample(
             t: Int(Date().timeIntervalSince1970),
             cpu: temps.cpuTemp,
@@ -309,11 +416,15 @@ public final class DaemonController {
             gpu2: temps.gpuTemps.count > 1 ? temps.gpuTemps[1].temp : nil,
             ctrl: controlTemp,
             rpm: primaryRpm,
-            targetPct: curvePct
+            targetPct: recordedTargetPct
         )
-        history.append(sample)
-        if history.count > 60 {
-            history.removeFirst(history.count - 60)
+        if history.last?.t == sample.t {
+            history[history.count - 1] = sample
+        } else {
+            history.append(sample)
+            if history.count > 60 {
+                history.removeFirst(history.count - 60)
+            }
         }
     }
 
@@ -340,7 +451,7 @@ public final class DaemonController {
             )
             if now - lastCritLogTime > 60.0 {
                 lastCritLogTime = now
-                fputs("[thermalctld] Critical temperature: \(temps.controlTemp)°C\n", stderr)
+                logError("Critical temperature: \(temps.controlTemp)°C")
             }
         }
 
@@ -369,7 +480,7 @@ public final class DaemonController {
                 )
                 if now - lastStallLogTime > 60.0 {
                     lastStallLogTime = now
-                    fputs("[thermalctld] Fan stall on \(fan.id): \(curr) RPM\n", stderr)
+                    logError("Fan stall on \(fan.id): \(curr) RPM")
                 }
             }
         } else {
@@ -543,6 +654,10 @@ public final class DaemonController {
             guard let profile = obj["profile"] as? String, curveEngine.setProfile(profile) else {
                 return errorJSON("Invalid profile")
             }
+            if sleepState == "dark_wake" {
+                sleepState = "awake"
+                hardware.invalidateWriteCache()
+            }
             manualOverride.removeAll()
             var cfg = configStore.config
             if powerConfig.batteryAutoProfileEnabled && powerSource == "battery" {
@@ -552,7 +667,7 @@ public final class DaemonController {
                 sessionBatteryProfileOverridden = false
                 cfg.activeProfile = profile
             }
-            configStore.save(cfg)
+            saveConfigLocked(cfg)
             controlStepLocked(now: ProcessInfo.processInfo.systemUptime)
             let resp = IPCResponse(status: "ok", activeProfile: profile, mode: currentModeLocked())
             return (try? encoder.encode(resp)) ?? errorJSON("Encode error")
@@ -565,7 +680,7 @@ public final class DaemonController {
             cachedAllSensorsTemps = nil
             var cfg = configStore.config
             cfg.sensorSource = source
-            configStore.save(cfg)
+            saveConfigLocked(cfg)
             controlStepLocked(now: ProcessInfo.processInfo.systemUptime)
             let resp = IPCResponse(status: "ok")
             return (try? encoder.encode(resp)) ?? errorJSON("Encode error")
@@ -587,6 +702,10 @@ public final class DaemonController {
             guard curveEngine.setCustomPoints(parsed, activate: true) else {
                 return errorJSON("Custom curve requires at least two valid [temp, percent] points")
             }
+            if sleepState == "dark_wake" {
+                sleepState = "awake"
+                hardware.invalidateWriteCache()
+            }
             manualOverride.removeAll()
             var cfg = configStore.config
             cfg.customCurve = curveEngine.customPoints.map { [$0.temp, $0.percent] }
@@ -597,7 +716,7 @@ public final class DaemonController {
                 sessionBatteryProfileOverridden = false
                 cfg.activeProfile = "custom"
             }
-            configStore.save(cfg)
+            saveConfigLocked(cfg)
             controlStepLocked(now: ProcessInfo.processInfo.systemUptime)
             let resp = IPCResponse(status: "ok", activeProfile: "custom", mode: currentModeLocked())
             return (try? encoder.encode(resp)) ?? errorJSON("Encode error")
@@ -618,7 +737,7 @@ public final class DaemonController {
                 stepDownRate: curveEngine.stepDownRate,
                 smoothingWindowSec: curveEngine.smoothingWindowSec
             )
-            configStore.save(cfg)
+            saveConfigLocked(cfg)
             let resp = IPCResponse(status: "ok")
             return (try? encoder.encode(resp)) ?? errorJSON("Encode error")
 
@@ -639,7 +758,7 @@ public final class DaemonController {
             }
             var cfg = configStore.config
             cfg.alerts = alertsConfig
-            configStore.save(cfg)
+            saveConfigLocked(cfg)
             let resp = IPCResponse(status: "ok")
             return (try? encoder.encode(resp)) ?? errorJSON("Encode error")
 
@@ -659,7 +778,7 @@ public final class DaemonController {
             var cfg = configStore.config
             cfg.power = powerConfig
             cfg.activeProfile = acProfile
-            configStore.save(cfg)
+            saveConfigLocked(cfg)
 
             sessionBatteryProfileOverridden = false
             if powerSource == "battery" && manualOverride.isEmpty {
@@ -685,6 +804,10 @@ public final class DaemonController {
                 return errorJSON("Unknown fan_id: \(fanId)")
             }
 
+            if sleepState == "dark_wake" {
+                sleepState = "awake"
+                hardware.invalidateWriteCache()
+            }
             for fan in targets {
                 let targetPct: Double
                 if let pct = pctNum?.doubleValue {
@@ -700,6 +823,10 @@ public final class DaemonController {
             return (try? encoder.encode(resp)) ?? errorJSON("Encode error")
 
         case "reset_auto":
+            if sleepState == "dark_wake" {
+                sleepState = "awake"
+                hardware.invalidateWriteCache()
+            }
             manualOverride.removeAll()
             curveEngine.setProfile("firmware")
             var cfg = configStore.config
@@ -710,7 +837,7 @@ public final class DaemonController {
                 sessionBatteryProfileOverridden = false
                 cfg.activeProfile = "firmware"
             }
-            configStore.save(cfg)
+            saveConfigLocked(cfg)
             controlStepLocked(now: ProcessInfo.processInfo.systemUptime)
             let resp = IPCResponse(status: "ok", activeProfile: "firmware", mode: "firmware")
             return (try? encoder.encode(resp)) ?? errorJSON("Encode error")
@@ -773,44 +900,84 @@ public final class DaemonController {
 
     private func serveClient(_ clientFD: Int32) {
         defer { close(clientFD) }
-        // On macOS/BSD, accept() inherits O_NONBLOCK from the listening socket; clear it
-        // so SO_RCVTIMEO/SO_SNDTIMEO govern blocking I/O cleanly.
+        // Keep O_NONBLOCK and enforce total per-request read/write deadlines via poll()
+        // so a stalled or slow-trickling local client cannot pin a worker indefinitely.
         let curFlags = fcntl(clientFD, F_GETFL, 0)
         if curFlags >= 0 {
-            _ = fcntl(clientFD, F_SETFL, curFlags & ~O_NONBLOCK)
+            _ = fcntl(clientFD, F_SETFL, curFlags | O_NONBLOCK)
         }
         var noSigPipe: Int32 = 1
         setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
-        var tv = timeval(tv_sec: 1, tv_usec: 0)
-        setsockopt(clientFD, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
-        setsockopt(clientFD, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 
         let peerUID = PeerAuth.peerUID(for: clientFD)
         let authorized = PeerAuth.isAuthorized(peerUID: peerUID, daemonUID: daemonUID)
 
+        let readDeadline = ProcessInfo.processInfo.systemUptime + Self.ipcTimeoutSec
         var reqData = Data()
         var buf = [UInt8](repeating: 0, count: 4096)
+        var gotCompleteRequest = false
+
         while reqData.count < Self.maxRequestBytes {
+            let remainingMs = Int32(((readDeadline - ProcessInfo.processInfo.systemUptime) * 1000.0).rounded(.up))
+            if remainingMs <= 0 { break }
+            var pfd = pollfd(fd: clientFD, events: Int16(POLLIN), revents: 0)
+            let ready = poll(&pfd, 1, remainingMs)
+            if ready < 0 {
+                if errno == EINTR { continue }
+                break
+            }
+            if ready == 0 {
+                break
+            }
             let n = Darwin.read(clientFD, &buf, buf.count)
-            if n <= 0 { break }
-            reqData.append(contentsOf: buf[0..<n])
-            if buf[0..<n].contains(0x0A) { break }
+            if n > 0 {
+                reqData.append(contentsOf: buf[0..<n])
+                if buf[0..<n].contains(0x0A) {
+                    gotCompleteRequest = true
+                    break
+                }
+            } else if n == 0 {
+                gotCompleteRequest = !reqData.isEmpty
+                break
+            } else if errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK {
+                continue
+            } else {
+                break
+            }
         }
 
         if let nl = reqData.firstIndex(of: 0x0A) {
             reqData = reqData.prefix(upTo: nl)
+            gotCompleteRequest = true
         }
-        guard !reqData.isEmpty else { return }
+        guard gotCompleteRequest, !reqData.isEmpty else { return }
 
         var resp = handleRequest(reqData, authorized: authorized)
         resp.append(0x0A)
+        let writeDeadline = ProcessInfo.processInfo.systemUptime + Self.ipcTimeoutSec
         resp.withUnsafeBytes { ptr in
             guard let base = ptr.baseAddress else { return }
             var sent = 0
             while sent < resp.count {
+                let remainingMs = Int32(((writeDeadline - ProcessInfo.processInfo.systemUptime) * 1000.0).rounded(.up))
+                if remainingMs <= 0 { break }
+                var pfd = pollfd(fd: clientFD, events: Int16(POLLOUT), revents: 0)
+                let ready = poll(&pfd, 1, remainingMs)
+                if ready < 0 {
+                    if errno == EINTR { continue }
+                    break
+                }
+                if ready == 0 {
+                    break
+                }
                 let n = Darwin.write(clientFD, base.advanced(by: sent), resp.count - sent)
-                if n <= 0 { break }
-                sent += n
+                if n > 0 {
+                    sent += n
+                } else if n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+                    continue
+                } else {
+                    break
+                }
             }
         }
     }
@@ -824,8 +991,10 @@ public final class DaemonController {
                     _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
                 }
             }
+            loopLock.lock()
             wakeReadFD = fds[0]
             wakeWriteFD = fds[1]
+            loopLock.unlock()
         }
     }
 
@@ -835,8 +1004,34 @@ public final class DaemonController {
         while Darwin.read(wakeReadFD, &buf, buf.count) > 0 {}
     }
 
+    private func acceptPendingClients() {
+        while true {
+            let clientFD = accept(serverFD, nil, nil)
+            if clientFD < 0 {
+                if errno == EINTR { continue }
+                break
+            }
+            if ipcSlots.wait(timeout: .now()) != .success {
+                close(clientFD)
+                continue
+            }
+            clientGroup.enter()
+            ipcQueue.async { [weak self] in
+                defer {
+                    self?.ipcSlots.signal()
+                    self?.clientGroup.leave()
+                }
+                self?.serveClient(clientFD)
+            }
+        }
+    }
+
     public func run(enableSystemPowerMonitor: Bool = true) throws {
+        loopLock.lock()
         running = true
+        hasStarted = true
+        loopLock.unlock()
+        systemPowerMonitorEnabled = enableSystemPowerMonitor
         defer { stop() }
         setupWakePipe()
         try setupSocket()
@@ -855,14 +1050,13 @@ public final class DaemonController {
             }
         }
 
-        fputs("[thermalctld] Active on \(socketPath) (profile=\(curveEngine.activeProfile))\n", stdout)
-        fflush(stdout)
+        logInfo("Active v\(AppVersion.current) on \(socketPath) (profile=\(curveEngine.activeProfile), fans=\(hardware.fanDescriptors.count))")
 
         var lastControlTime: Double = 0
         var lastWallTime: Double = Date().timeIntervalSince1970
         var lastMonoTime: Double = ProcessInfo.processInfo.systemUptime
 
-        while running {
+        while isRunning {
             let wallNow = Date().timeIntervalSince1970
             let monoNow = ProcessInfo.processInfo.systemUptime
             let wallDelta = wallNow - lastWallTime
@@ -872,7 +1066,7 @@ public final class DaemonController {
                 let wasAwake = (sleepState == "awake")
                 lock.unlock()
                 if wasAwake {
-                    handleSystemDidWake(isDarkWake: enableSystemPowerMonitor ? (csmc_is_dark_wake() == 1) : false)
+                    handleSystemDidWake(isDarkWake: enableSystemPowerMonitor ? darkWakeProbe() : false)
                 }
             }
             lastWallTime = wallNow
@@ -908,22 +1102,35 @@ public final class DaemonController {
                     drainWakePipe()
                 }
                 if (pfds[0].revents & Int16(POLLIN)) != 0 {
-                    let clientFD = accept(serverFD, nil, nil)
-                    if clientFD >= 0 {
-                        serveClient(clientFD)
-                    }
+                    acceptPendingClients()
                 }
             }
         }
     }
 
     public func requestStop() {
+        loopLock.lock()
         running = false
-        wakeLoop()
+        let fd = wakeWriteFD
+        if fd >= 0 {
+            var byte: UInt8 = 1
+            _ = Darwin.write(fd, &byte, 1)
+        }
+        loopLock.unlock()
     }
 
     public func stop() {
+        loopLock.lock()
         running = false
+        let shouldLogShutdown = hasStarted
+        hasStarted = false
+        let writeFD = wakeWriteFD
+        wakeWriteFD = -1
+        loopLock.unlock()
+
+        if writeFD >= 0 {
+            close(writeFD)
+        }
         if let obs = lowPowerObserver {
             NotificationCenter.default.removeObserver(obs)
             lowPowerObserver = nil
@@ -932,21 +1139,25 @@ public final class DaemonController {
             csmc_power_monitor_stop(handle)
             powerMonitorHandle = nil
         }
-        hardware.restoreFailsafe()
-        if wakeReadFD >= 0 {
-            close(wakeReadFD)
-            wakeReadFD = -1
-        }
-        if wakeWriteFD >= 0 {
-            close(wakeWriteFD)
-            wakeWriteFD = -1
-        }
         if serverFD >= 0 {
             close(serverFD)
             serverFD = -1
         }
         if FileManager.default.fileExists(atPath: socketPath) {
             unlink(socketPath)
+        }
+        _ = clientGroup.wait(timeout: .now() + 1.5)
+
+        lock.lock()
+        hardware.restoreFailsafe()
+        lock.unlock()
+
+        if shouldLogShutdown {
+            logInfo("Shutting down; restored hardware firmware fan control")
+        }
+        if wakeReadFD >= 0 {
+            close(wakeReadFD)
+            wakeReadFD = -1
         }
     }
 }

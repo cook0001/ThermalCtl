@@ -45,14 +45,14 @@ struct ThermalCtlApp: App {
                 }
             )
         } label: {
-            MenuBarLabel(state: model.menuBarState)
+            MenuBarLabel(state: model.menuBarState.labelState)
         }
         .menuBarExtraStyle(.menu)
     }
 }
 
 private struct MenuBarLabel: View {
-    @ObservedObject var state: MenuBarState
+    @ObservedObject var state: MenuBarLabelState
 
     var body: some View {
         HStack(spacing: 4) {
@@ -67,10 +67,11 @@ private struct MainContentView: View {
     @ObservedObject var model: ThermalCtlModel
     let appDelegate: AppDelegate
     @Environment(\.openWindow) private var openWindow
+    @State private var selectedTab: AppTab = .dashboard
 
     var body: some View {
         NavigationSplitView {
-            List(AppTab.allCases, selection: $model.selectedTab) { tab in
+            List(AppTab.allCases, selection: $selectedTab) { tab in
                 Label(tab.rawValue, systemImage: tab.iconName)
                     .tag(tab)
             }
@@ -78,7 +79,7 @@ private struct MainContentView: View {
             .navigationSplitViewColumnWidth(min: 170, ideal: 190, max: 220)
         } detail: {
             Group {
-                switch model.selectedTab {
+                switch selectedTab {
                 case .dashboard:
                     DashboardView(model: model)
                 case .curve:
@@ -102,7 +103,11 @@ private struct MainContentView: View {
                 }
             }
         }
+        .onChange(of: selectedTab) { next in
+            model.setSelectedTab(next)
+        }
         .onAppear {
+            model.setSelectedTab(selectedTab)
             appDelegate.setOpenMainWindowAction { openWindow(id: "main") }
             appDelegate.setVisibilityChangeHandler { [weak model] visible in
                 model?.setMainWindowVisible(visible)
@@ -381,6 +386,10 @@ private final class WindowObserverView: NSView {
         let id = ObjectIdentifier(window)
         guard id != lastWindowID else { return }
         lastWindowID = id
-        onWindowAttached?(window)
+        let callback = onWindowAttached
+        DispatchQueue.main.async { [weak window] in
+            guard let window else { return }
+            callback?(window)
+        }
     }
 }

@@ -74,14 +74,29 @@ public enum PeerAuth {
             }
         }
 
-        guard let pw = getpwuid(uid), let namePtr = pw.pointee.pw_name else {
+        var pwd = passwd()
+        var pwBuf = [CChar](repeating: 0, count: 4096)
+        var pwResult: UnsafeMutablePointer<passwd>?
+        guard getpwuid_r(uid, &pwd, &pwBuf, pwBuf.count, &pwResult) == 0,
+              let pw = pwResult,
+              let namePtr = pw.pointee.pw_name else {
             return false
         }
         let username = String(cString: namePtr)
         let primaryGid = pw.pointee.pw_gid
 
         for gname in allowedGroups {
-            guard let gr = getgrnam(gname) else { continue }
+            var grp = group()
+            var grResult: UnsafeMutablePointer<group>?
+            var bufSize = 4096
+            var grBuf = [CChar](repeating: 0, count: bufSize)
+            var rc = getgrnam_r(gname, &grp, &grBuf, bufSize, &grResult)
+            while rc == ERANGE && bufSize < 262144 {
+                bufSize *= 2
+                grBuf = [CChar](repeating: 0, count: bufSize)
+                rc = getgrnam_r(gname, &grp, &grBuf, bufSize, &grResult)
+            }
+            guard rc == 0, let gr = grResult else { continue }
             if primaryGid == gr.pointee.gr_gid {
                 return true
             }
@@ -101,8 +116,6 @@ public enum PeerAuth {
 public final class UnixIPCClient: @unchecked Sendable {
     public let socketPath: String?
     private let lock = NSLock()
-    private let decoder = JSONDecoder()
-    private var readBuffer = [UInt8](repeating: 0, count: 16384)
     private var _lastError: String?
 
     public var lastError: String? {
@@ -122,26 +135,53 @@ public final class UnixIPCClient: @unchecked Sendable {
         self.socketPath = socketPath
     }
 
-    private func resolveSocket() -> String? {
-        for path in SocketPaths.candidateSockets(explicit: socketPath) {
-            if FileManager.default.fileExists(atPath: path) {
-                return path
-            }
+    private func existingCandidateSockets() -> [String] {
+        SocketPaths.candidateSockets(explicit: socketPath).filter {
+            FileManager.default.fileExists(atPath: $0)
         }
-        return nil
     }
 
     public func sendRequest(_ payload: [String: Any], timeoutSeconds: Int = 1) -> IPCResponse? {
         lastError = nil
-        guard let path = resolveSocket() else {
+        let candidates = existingCandidateSockets()
+        guard !candidates.isEmpty else {
             lastError = "Daemon socket not found"
             return nil
         }
 
+        guard var reqData = try? JSONSerialization.data(withJSONObject: payload) else {
+            lastError = "Failed to encode IPC request"
+            return nil
+        }
+        reqData.append(0x0A)
+
+        var lastFailure = "Daemon socket not found"
+        for path in candidates {
+            let result = sendRequest(reqData, toSocketPath: path, timeoutSeconds: timeoutSeconds)
+            if let resp = result.response {
+                lastError = result.error
+                return resp
+            }
+            if let err = result.error {
+                lastFailure = err
+            }
+            if !result.shouldTryNextCandidate {
+                break
+            }
+        }
+
+        lastError = lastFailure
+        return nil
+    }
+
+    private func sendRequest(
+        _ reqData: Data,
+        toSocketPath path: String,
+        timeoutSeconds: Int
+    ) -> (response: IPCResponse?, error: String?, shouldTryNextCandidate: Bool) {
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else {
-            lastError = "Failed to create Unix socket"
-            return nil
+            return (nil, "Failed to create Unix socket", false)
         }
         defer { close(fd) }
 
@@ -156,8 +196,7 @@ public final class UnixIPCClient: @unchecked Sendable {
         let maxLen = MemoryLayout.size(ofValue: addr.sun_path)
         let pathBytes = Array(path.utf8)
         guard pathBytes.count < maxLen else {
-            lastError = "Socket path too long"
-            return nil
+            return (nil, "Socket path too long", true)
         }
         withUnsafeMutableBytes(of: &addr.sun_path) { rawBuf in
             rawBuf.copyBytes(from: pathBytes)
@@ -170,15 +209,9 @@ public final class UnixIPCClient: @unchecked Sendable {
             }
         }
         guard connectRes == 0 else {
-            lastError = "Failed to connect to daemon (\(String(cString: strerror(errno))))"
-            return nil
+            let errStr = String(cString: strerror(errno))
+            return (nil, "Failed to connect to daemon (\(errStr))", true)
         }
-
-        guard var reqData = try? JSONSerialization.data(withJSONObject: payload) else {
-            lastError = "Failed to encode IPC request"
-            return nil
-        }
-        reqData.append(0x0A)
 
         let writeOk = reqData.withUnsafeBytes { buf -> Bool in
             guard let base = buf.baseAddress else { return false }
@@ -191,12 +224,10 @@ public final class UnixIPCClient: @unchecked Sendable {
             return true
         }
         guard writeOk else {
-            lastError = "Failed writing IPC request"
-            return nil
+            return (nil, "Failed writing IPC request", false)
         }
 
-        lock.lock()
-        defer { lock.unlock() }
+        var readBuffer = [UInt8](repeating: 0, count: 16384)
         var responseData = Data()
         while responseData.count < 512 * 1024 {
             let n = Darwin.read(fd, &readBuffer, readBuffer.count)
@@ -209,19 +240,15 @@ public final class UnixIPCClient: @unchecked Sendable {
             responseData = responseData.prefix(upTo: nlIndex)
         }
         guard !responseData.isEmpty else {
-            _lastError = "Empty response from daemon"
-            return nil
+            return (nil, "Empty response from daemon", false)
         }
 
         do {
-            let resp = try decoder.decode(IPCResponse.self, from: responseData)
-            if resp.status != "ok" {
-                _lastError = resp.message ?? "Daemon returned an error"
-            }
-            return resp
+            let resp = try JSONDecoder().decode(IPCResponse.self, from: responseData)
+            let err = resp.status == "ok" ? nil : (resp.message ?? "Daemon returned an error")
+            return (resp, err, false)
         } catch {
-            _lastError = "Invalid JSON response: \(error.localizedDescription)"
-            return nil
+            return (nil, "Invalid JSON response: \(error.localizedDescription)", false)
         }
     }
 
@@ -229,7 +256,8 @@ public final class UnixIPCClient: @unchecked Sendable {
         includeSensors: Bool = true,
         includeHistory: Bool = true,
         includeConflicts: Bool = true,
-        fallbackHardware: HardwareBackend? = nil
+        fallbackHardware: HardwareBackend? = nil,
+        fallbackHardwareProvider: (() -> HardwareBackend)? = nil
     ) -> StatusData {
         let payload: [String: Any] = [
             "action": "status",
@@ -242,7 +270,7 @@ public final class UnixIPCClient: @unchecked Sendable {
             return data
         }
 
-        let hw = fallbackHardware ?? AppleSMCBackend()
+        let hw = fallbackHardware ?? fallbackHardwareProvider?() ?? AppleSMCBackend()
         let cfg = ConfigStore().config
         let engine = CurveEngine(
             customPoints: cfg.customCurve.compactMap { $0.count >= 2 ? CurvePoint(temp: $0[0], percent: $0[1]) : nil },
@@ -299,13 +327,46 @@ public final class UnixIPCClient: @unchecked Sendable {
         )
     }
 
-    public func getSummary(fallbackHardware: HardwareBackend? = nil) -> SummaryData {
-        if let resp = sendRequest(["action": "summary"]), resp.status == "ok", var summary = resp.summary {
-            summary.daemonConnected = true
-            return summary
+    public func getSummary(
+        fallbackHardware: HardwareBackend? = nil,
+        fallbackHardwareProvider: (() -> HardwareBackend)? = nil
+    ) -> SummaryData {
+        if let resp = sendRequest(["action": "summary"]) {
+            if resp.status == "ok", var summary = resp.summary {
+                summary.daemonConnected = true
+                return summary
+            }
+            // Older daemons (e.g. v1.0.x) do not implement "summary" but support "status".
+            if resp.status == "error",
+               (resp.message ?? "").localizedCaseInsensitiveContains("unknown action"),
+               let statusResp = sendRequest([
+                   "action": "status",
+                   "include_sensors": false,
+                   "include_history": false,
+                   "include_conflicts": false,
+               ]),
+               statusResp.status == "ok",
+               let data = statusResp.data {
+                return SummaryData(
+                    daemonConnected: true,
+                    authorized: data.authorized,
+                    mode: data.mode,
+                    activeProfile: data.curve.activeProfile,
+                    powerSource: data.powerSource,
+                    lowPowerMode: data.lowPowerMode,
+                    sleepState: data.sleepState,
+                    autoProfileActive: data.power.autoProfileActive,
+                    controlTemp: data.temperatures.controlTemp,
+                    cpuTemp: data.temperatures.cpuTemp,
+                    gpuTemps: data.temperatures.gpuTemps,
+                    fans: data.fans,
+                    manualOverrides: data.manualOverrides,
+                    activeAlerts: data.activeAlerts
+                )
+            }
         }
 
-        let hw = fallbackHardware ?? AppleSMCBackend()
+        let hw = fallbackHardware ?? fallbackHardwareProvider?() ?? AppleSMCBackend()
         let cfg = ConfigStore().config
         let temps = hw.getTemperatures(source: cfg.sensorSource, includeAllSensors: false)
         let fans = hw.getFanStatuses()
