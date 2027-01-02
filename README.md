@@ -2,6 +2,8 @@
 
 Native macOS fan controller and AppleSMC thermal monitor written in Swift. Companion macOS project to [linux-fan-control](https://github.com/cook0001/linux-fan-control), sharing the same normalized curve engine, configuration schema, and Unix-socket IPC protocol.
 
+Downloads and setup guide: [fancontrol.patchcraft.dev/thermalctl.html](https://fancontrol.patchcraft.dev/thermalctl.html)
+
 ## Architecture
 
 - **CSMC (`Sources/CSMC`)**: ABI-verified 80-byte C `IOKit` bridge for `AppleSMC`. Supports Intel (`fpe2`, `sp78`, `{fds`, `FS! ` bitmask / `F{i}Md`) and Apple Silicon (`flt `, `F{i}Md`) key formats.
